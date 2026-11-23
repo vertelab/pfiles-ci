@@ -18,12 +18,19 @@ Edition-specific security checks (Odoo 20 changed the shape of ir.model.access):
   UNLISTED_SECURITY_FILE the manifest loads a security file the edition cannot read (ERROR)
   BAD_DOMAIN_NAME        the domain uses a name outside the edition's eval context (ERROR)
 
-Edition-specific manifest checks (Odoo compares the manifest version against the
-running series, and silently skips a module whose version does not match):
+Manifest version (a p-file must not name an edition):
 
-  MANIFEST_VERSION       a generated __manifest__.py does not carry the edition
-                         as the version prefix -- '<edition>.<module version>'
-                         (ERROR). Only manifests with a __manifest__.p.py source
+  MANIFEST_VERSION       a p-file-sourced __manifest__.py names an Odoo edition
+                         in its version ('18.0.1.0.0') or has no module version
+                         at all (ERROR). The version is the plain module version
+                         -- '1.0.0' -- on every edition; Odoo prefixes the
+                         series itself in adapt_version() when it loads the
+                         module, so '1.0.0' becomes 18.0.1.0.0 on 18.0 and
+                         20.0.1.0.0 on 20.0. A literal prefix is not merely
+                         redundant: on another edition adapt_version() does not
+                         strip it but prefixes it again ('20.0.18.0.1.0.0'),
+                         which raises ValueError and can fail the whole registry
+                         load. Only manifests with a __manifest__.p.py source
                          are checked; a hand-written manifest is left alone.
 
 Usage:
@@ -245,14 +252,31 @@ def csv_rows(path):
 VERSION_RE = re.compile(r"""['\"]version['\"]\s*:\s*['\"]([^'\"]+)['\"]""")
 MODULE_VERSION_RE = re.compile(r"^\d+(\.\d+)*$")
 
+# An Odoo series major is at least 8; a module version major is a small number.
+# Two numbers alone do not distinguish '18.0.1.0' from a module version -- but
+# the major does. Kept in step with MIN_SERIES_MAJOR in pfiles-manifest-version.py.
+MIN_SERIES_MAJOR = 8
+
 
 def manifest_version_findings(root, version):
-    """The manifest version must carry the edition as its prefix.
+    """A generated manifest must NOT name an edition in its version.
 
-    Odoo reads the series from the string before the first dot and silently
-    skips a module whose series does not match the running one. A p-file that
-    says '1.0' on every edition therefore gives an uncomparable version and
-    makes migration scripts impossible to match per edition.
+    The p-file owns the module version ('1.0.0') and Odoo adds the series when
+    it loads the module:
+
+        adapt_version('1.0.0')  ->  '18.0.1.0.0'   (on 18.0)
+                                ->  '20.0.1.0.0'   (on 20.0)
+
+    Naming the edition in the p-file is therefore wrong twice over. On its own
+    edition adapt_version() leaves the string alone, so the manifest merely
+    repeats what Odoo would have added; on any other edition the string does
+    not start with that series, so adapt_version() prefixes it *again*:
+    '20.0.18.0.1.0.0' -- which fails MODULE_VERSION_RE inside Odoo and raises
+    ValueError, and since get_manifest() re-raises for an installable module
+    the whole registry load fails.
+
+    An #if VERSION chain in the p-file is not a fix either: it makes the p-file
+    edition-specific, which is the thing p-files exist to avoid.
 
     Only generated manifests are checked: a hand-written __manifest__.py has no
     p-source and is somebody else's decision. The version is read with a regex,
@@ -280,26 +304,36 @@ def manifest_version_findings(root, version):
     match = VERSION_RE.search(text)
     if match is None:
         return [(ERR, "MANIFEST_VERSION", "__manifest__.py",
-                 "the manifest has no version -- Odoo then assumes 1.0, which "
-                 f"carries no edition (expected {version}.<module version>)")], info
+                 "the manifest has no version -- Odoo then assumes '1.0', which "
+                 "carries no module version at all (write e.g. '1.0.0')")], info
 
     found = match.group(1).strip()
     info["version"] = found
-    # The series is everything before the module version; an edition is
-    # always '<major>.<minor>' (18.0, 20.0), so it cannot be split on the
-    # first dot without turning 18.0.1.0 into series '18'.
+    # An edition is always '<major>.<minor>' (18.0, 20.0), so the series cannot
+    # be split off on the first dot alone: '18.0.1.0.0' is series '18.0' plus
+    # version '1.0.0', not series '18' plus '0.1.0.0'.
     parts = found.split(".")
-    series = ".".join(parts[:2])
-    module_version = ".".join(parts[2:])
+    named_series = ".".join(parts[:2]) if len(parts) >= 2 else ""
 
-    if series != version:
+    if MODULE_VERSION_RE.match(found) is None:
         return [(ERR, "MANIFEST_VERSION", "__manifest__.py",
-                 f"version '{found}' names series '{series}' -- expected {version} "
-                 f"(the form is <edition>.<module version>, e.g. {version}.1.0)")], info
-    if not module_version or not MODULE_VERSION_RE.match(module_version):
+                 f"version '{found}' is not a module version -- write the plain "
+                 f"module version, e.g. '1.0.0' (Odoo adds the series itself: "
+                 f"{version}.1.0.0)")], info
+    # An edition prefix is '<major>.<minor>.<rest>' with a module-version head of
+    # at least 8 -- see MIN_SERIES_MAJOR in pfiles-manifest-version.py. A plain
+    # '1.0.0' has the same shape and must pass.
+    named_major = int(parts[0]) if len(parts) > 2 else 0
+    if len(parts) == 2 and named_series == version:
         return [(ERR, "MANIFEST_VERSION", "__manifest__.py",
-                 f"version '{found}' has no module version after the edition -- "
-                 f"the form is <edition>.<module version>, e.g. {version}.1.0")], info
+                 f"version '{found}' is a bare edition, not a module version -- "
+                 f"write the module version, e.g. '1.0.0'")], info
+    if len(parts) > 2 and (named_series == version or named_major >= MIN_SERIES_MAJOR):
+        return [(ERR, "MANIFEST_VERSION", "__manifest__.py",
+                 f"version '{found}' names an Odoo edition in the p-file -- write "
+                 f"only the module version, e.g. '1.0.0' (Odoo prefixes "
+                 f"'{version}' when it loads the module, and a literal prefix "
+                 f"breaks every other edition)")], info
     return [], info
 
 

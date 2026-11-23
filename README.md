@@ -87,6 +87,40 @@ Five gates plus a sync check:
 Gates 1–4 run once. Gate 5 runs **per edition** in a matrix, so a broken 20.0
 cannot hide behind a green 18.0.
 
+### The manifest version names no edition
+
+Gate 1 also checks the manifest of every p-file module. Its version is the
+plain module version — `'1.0.0'` — on every edition, and no `#if VERSION`
+chain. Odoo adds the series itself when it loads the module, in
+`adapt_version()`:
+
+```
+adapt_version('1.0.0')  ->  '18.0.1.0.0'   on 18.0
+                        ->  '20.0.1.0.0'   on 20.0
+```
+
+A literal prefix is not merely redundant:
+
+* on its own edition `adapt_version()` passes it through, so the manifest just
+  repeats what Odoo would have added;
+* on any other edition the string does not start with that series, so
+  `adapt_version()` prefixes it **again** → `20.0.18.0.1.0.0`, which fails its
+  version regex and raises `ValueError`. `get_manifest()` re-raises for an
+  installable module, so the **whole registry load** can fail.
+
+An `#if VERSION` chain is not a fix either — it makes the p-file
+edition-specific, which is the thing p-files exist to avoid.
+
+Migrate a repo with:
+
+```bash
+.github/pfiles-manifest-version.py --repo . --check   # what would change
+.github/pfiles-manifest-version.py --repo . --apply   # strip it
+```
+
+The migration **removes** the prefix. It does not write a chain, and it
+collapses an existing chain into the single version line it produced.
+
 ### Environment error vs broken module
 
 Gate 5 distinguishes three outcomes:

@@ -200,7 +200,7 @@ class TestSecurityFindings(unittest.TestCase):
 
 
 class TestManifestVersion(unittest.TestCase):
-    """A generated manifest must carry the edition as its version prefix."""
+    """A p-file manifest holds the plain module version -- never an edition."""
 
     def setUp(self):
         self.repo = Repo()
@@ -216,73 +216,73 @@ class TestManifestVersion(unittest.TestCase):
         self.repo.write("mod/__manifest__.py", generated)
         return check_mod.manifest_version_findings(root, version)
 
-    def test_missing_prefix_fails(self):
-        f, info = self._check("18.0",
-                              "{'name': 'M', 'version': '1.0'}",
-                              "{'name': 'M', 'version': '1.0'}")
-        self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
-        self.assertIn("expected 18.0", f[0][3])
-        self.assertEqual(info["version"], "1.0")
+    # -- the rule: no edition in the p-file -------------------------------
 
-    def test_foreign_prefix_names_both_series(self):
+    def test_plain_module_version_passes(self):
+        f, info = self._check("18.0",
+                              "{'name': 'M', 'version': '1.0.0'}",
+                              "{'name': 'M', 'version': '1.0.0'}")
+        self.assertEqual(f, [])
+        self.assertEqual(info["version"], "1.0.0")
+
+    def test_two_part_module_version_passes(self):
+        f, _ = self._check("18.0",
+                           "{'name': 'M', 'version': '1.0'}",
+                           "{'name': 'M', 'version': '1.0'}")
+        self.assertEqual(f, [])
+
+    def test_own_edition_prefix_fails(self):
+        # 18.0 on the 18.0 branch: adapt_version() would pass it through, so
+        # the manifest merely repeats what Odoo adds -- still a p-file that
+        # names one edition and breaks on the next.
+        f, _ = self._check("18.0",
+                           "{'name': 'M', 'version': '18.0.1.0.0'}",
+                           "{'name': 'M', 'version': '18.0.1.0.0'}")
+        self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
+        self.assertIn("names an Odoo edition", f[0][3])
+        self.assertIn("1.0.0", f[0][3])
+
+    def test_foreign_edition_prefix_fails(self):
         f, _ = self._check("18.0",
                            "{'name': 'M', 'version': '20.0.1.0'}",
-                           "{'name': 'M', 'version': '1.0'}")
+                           "{'name': 'M', 'version': '20.0.1.0'}")
         self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
-        self.assertIn("20.0", f[0][3])
-        self.assertIn("18.0", f[0][3])
+        self.assertIn("20.0.1.0", f[0][3])
 
-    def test_series_without_module_version_fails(self):
+    def test_unknown_series_prefix_fails(self):
+        # The series list in the runner need not know 14.0 for the prefix to
+        # be wrong: the shape '<major>.<minor>.<rest>' is enough.
+        f, _ = self._check("18.0",
+                           "{'name': 'M', 'version': '14.0.3.1.0'}",
+                           "{'name': 'M', 'version': '14.0.3.1.0'}")
+        self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
+
+    def test_bare_series_fails(self):
         f, _ = self._check("18.0",
                            "{'name': 'M', 'version': '18.0'}",
-                           "{'name': 'M', 'version': '1.0'}")
+                           "{'name': 'M', 'version': '18.0'}")
         self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
-        self.assertIn("module version", f[0][3])
+        self.assertIn("not a module version", f[0][3])
 
-    def test_correct_chain_passes_on_each_edition(self):
-        # The real p-file: the expansion picks the line for the edition.
-        source = textwrap.dedent("""\
-            {
-                'name': 'M',
-                # #if VERSION == "20.0"
-                'version': '20.0.1.0',
-                # #elif VERSION == "19.0"
-                'version': '19.0.1.0',
-                # #elif VERSION == "18.0"
-                'version': '18.0.1.0',
-                # #else
-                'version': '20.0.1.0',
-                # #endif
-            }
-            """)
-        self.repo.write("mod/__init__.py", "")
-        self.repo.write("mod/__manifest__.p.py", source)
-        have_preprocess = shutil.which("preprocess") is not None
-        for edition in ("18.0", "19.0", "20.0"):
-            if have_preprocess:
-                out = subprocess.run(
-                    ["preprocess", "-D", "VERSION=" + edition,
-                     os.path.join(self.repo.path, "mod", "__manifest__.p.py")],
-                    capture_output=True, text=True, check=True).stdout
-                self.repo.write("mod/__manifest__.py", out)
-            else:
-                self.repo.write("mod/__manifest__.py",
-                                "{'name': 'M', 'version': '%s.1.0'}" % edition)
-            f, info = check_mod.manifest_version_findings(
-                os.path.join(self.repo.path, "mod"), edition)
-            self.assertEqual(f, [], "%s: %s" % (edition, f))
-            self.assertEqual(info["version"], "%s.1.0" % edition)
+    def test_if_chain_does_not_rescue_the_manifest(self):
+        # An #if VERSION chain makes the p-file edition-specific -- the one
+        # thing a p-file must not be. The expanded output still names an
+        # edition, so the gate fires.
+        f, _ = self._check("18.0",
+                           "{'name': 'M', 'version': '18.0.1.0'}",
+                           "{'name': 'M'}")
+        self.assertEqual([x[1] for x in f], ["MANIFEST_VERSION"])
 
     def test_hand_written_manifest_is_left_alone(self):
         # No p-source: the manifest is the source itself.
-        f, info = self._check("18.0", "{'name': 'M', 'version': '1.0'}")
+        f, info = self._check("18.0", "{'name': 'M', 'version': '18.0.1.0.0'}")
         self.assertEqual(f, [])
         self.assertFalse(info["generated"])
 
     def test_no_expand_still_checks_the_committed_manifest(self):
         self.repo.write("mod/__init__.py", "")
-        self.repo.write("mod/__manifest__.p.py", "{'name': 'M', 'version': '1.0'}")
-        self.repo.write("mod/__manifest__.py", "{'name': 'M', 'version': '1.0'}")
+        self.repo.write("mod/__manifest__.p.py", "{'name': 'M', 'version': '18.0.1.0.0'}")
+        self.repo.write("mod/__manifest__.py", "{'name': 'M', 'version': '18.0.1.0.0'}")
         proc = subprocess.run(
             [sys.executable, os.path.join(SCRIPTS, "pfiles-check.py"),
              "--version", "18.0", "--no-expand", os.path.join(self.repo.path, "mod")],
@@ -300,13 +300,13 @@ class TestManifestVersion(unittest.TestCase):
         # The regex must not need a literal manifest.
         f, _ = self._check("18.0",
                            "{'name': 'M', 'data': open(__file__).read(), "
-                           "'version': '18.0.2.1'}",
-                           "{'name': 'M', 'version': '1.0'}")
+                           "'version': '2.1'}",
+                           "{'name': 'M', 'version': '2.1'}")
         self.assertEqual(f, [])
 
 
 class TestManifestMigration(unittest.TestCase):
-    """The migration script: rewrite the version line, idempotent, --check."""
+    """The migration strips the edition; it must not write an #if chain."""
 
     def setUp(self):
         self.repo = Repo()
@@ -315,63 +315,90 @@ class TestManifestMigration(unittest.TestCase):
     def tearDown(self):
         self.repo.cleanup()
 
-    def _manifest(self, root="mod", body=None):
+    def _manifest(self, body=None, root="mod"):
         self.repo.write(root + "/__init__.py", "")
         self.repo.write(root + "/__manifest__.p.py",
                         body if body is not None else
                         "{'name': 'M', 'version': '1.0'}")
         return os.path.join(self.repo.path, root, "__manifest__.p.py")
 
-    def test_module_version_from_plain_1_0(self):
-        self.assertEqual(manifest_mod.module_version("1.0", ["18.0", "20.0"]), "1.0")
+    def test_strip_series(self):
+        s = manifest_mod.strip_series
+        self.assertEqual(s("1.0.0", ["18.0"]), ("1.0.0", None))
+        self.assertEqual(s("1.0", ["18.0"]), ("1.0", None))
+        self.assertEqual(s("18.0.1.0.0", ["18.0"]), ("1.0.0", "18.0"))
+        self.assertEqual(s("19.0.1.0", ["18.0"]), ("1.0", "19.0"))
+        self.assertEqual(s("14.0.3.1", []), ("3.1", "14.0"))
+        self.assertEqual(s("18.0", ["18.0"]), ("1.0", "18.0"))
 
-    def test_module_version_from_bare_series(self):
-        self.assertEqual(manifest_mod.module_version("17.0", ["18.0", "20.0"]), "1.0")
+    def test_plain_version_needs_no_migration(self):
+        self._manifest("{'name': 'M', 'version': '1.0.0'}")
+        self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 0)
 
-    def test_module_version_strips_a_known_series(self):
-        self.assertEqual(manifest_mod.module_version("17.0.2.1", ["17.0", "20.0"]), "2.1")
-
-    def test_module_version_keeps_a_four_part_version(self):
-        self.assertEqual(manifest_mod.module_version("1.0.1", ["18.0"]), "1.0.1")
-
-    def test_check_reports_without_touching_the_file(self):
-        path = self._manifest()
-        before = open(path, encoding="utf-8").read()
-        self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 1)
-        self.assertEqual(open(path, encoding="utf-8").read(), before)
-
-    def test_apply_writes_one_branch_per_series(self):
-        path = self._manifest()
+    def test_own_edition_prefix_is_stripped(self):
+        path = self._manifest("{'name': 'M', 'version': '18.0.1.0.0'}")
         manifest_mod.main(["--repo", self.repo.path, "--apply"])
         text = open(path, encoding="utf-8").read()
-        for edition in ("18.0", "19.0", "20.0"):
-            self.assertIn("'version': '%s.1.0'" % edition, text)
-        self.assertIn('# #if VERSION == "20.0"', text)
-        self.assertIn('# #else', text)
+        self.assertIn("'version': '1.0.0'", text)
+        self.assertNotIn("18.0.1.0.0", text)
+
+    def test_migration_writes_no_conditional(self):
+        # The whole point: no '# #if VERSION' chain, on any manifest.
+        path = self._manifest("{'name': 'M', 'version': '20.0.1.0'}")
+        manifest_mod.main(["--repo", self.repo.path, "--apply"])
+        text = open(path, encoding="utf-8").read()
+        self.assertNotIn("VERSION", text)
+        self.assertNotIn("# #if", text)
+        self.assertIn("'version': '1.0'", text)
+
+    def test_existing_chain_collapses_to_one_version(self):
+        body = textwrap.dedent("""\
+            {
+                'name': 'M',
+                # #if VERSION == "20.0"
+                'version': '20.0.1.0',
+                # #elif VERSION == "18.0"
+                'version': '18.0.1.0',
+                # #else
+                'version': '18.0.1.0',
+                # #endif
+            }
+            """)
+        path = self._manifest(body)
+        self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 1)
+        manifest_mod.main(["--repo", self.repo.path, "--apply"])
+        text = open(path, encoding="utf-8").read()
+        self.assertNotIn("#if", text)
+        self.assertNotIn("#endif", text)
+        self.assertIn("'version': '1.0'", text)
 
     def test_apply_is_idempotent(self):
-        self._manifest()
+        self._manifest("{'name': 'M', 'version': '18.0.1.0.0'}")
         manifest_mod.main(["--repo", self.repo.path, "--apply"])
         path = os.path.join(self.repo.path, "mod", "__manifest__.p.py")
         once = open(path, encoding="utf-8").read()
         self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 0)
         manifest_mod.main(["--repo", self.repo.path, "--apply"])
-        self.assertEqual(open(path, encoding="utf-8").read(), once,
-                         "a second run must not stack a new chain")
+        self.assertEqual(open(path, encoding="utf-8").read(), once)
 
-    def test_series_written_highest_first(self):
-        block = manifest_mod.build_chain("    ", "'", "1.0", ["18.0", "20.0", "19.0"])
-        order = [ln for ln in block.splitlines() if "VERSION" in ln]
-        self.assertIn("20.0", order[0])
-        self.assertIn("19.0", order[1])
-        self.assertIn("18.0", order[2])
+    def test_check_reports_without_touching_the_file(self):
+        path = self._manifest("{'name': 'M', 'version': '18.0.1.0.0'}")
+        before = open(path, encoding="utf-8").read()
+        self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 1)
+        self.assertEqual(open(path, encoding="utf-8").read(), before)
 
-    def test_missing_series_is_a_usage_error(self):
+    def test_series_falls_back_to_the_branch(self):
+        # No .pfiles-ci: the branch name is the edition.
+        self.repo.write(".pfiles-ci", "")
         self.repo.write("mod/__init__.py", "")
-        self.repo.write("mod/__manifest__.p.py", "{'name': 'M', 'version': '1.0'}")
-        os.remove(os.path.join(self.repo.path, ".pfiles-ci"))
-        with self.assertRaises(SystemExit):
-            manifest_mod.main(["--repo", self.repo.path, "--check"])
+        self.repo.write("mod/__manifest__.p.py", "{'name': 'M', 'version': '18.0.1.0'}")
+        self.assertEqual(manifest_mod.branch_series(self.repo.path), ["18.0"])
+
+    def test_no_series_is_not_a_usage_error(self):
+        # Without .pfiles-ci or a usable branch the shape rule still strips it.
+        self.repo.write(".pfiles-ci", "")
+        self._manifest("{'name': 'M', 'version': '18.0.1.0.0'}")
+        self.assertEqual(manifest_mod.main(["--repo", self.repo.path, "--check"]), 1)
 
 
 class TestEditionsConfig(unittest.TestCase):

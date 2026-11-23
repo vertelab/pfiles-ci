@@ -1,40 +1,43 @@
 #!/usr/bin/env python3
-"""pfiles-manifest-version.py -- give the manifest a version that carries the edition.
+"""pfiles-manifest-version.py -- strip a hardcoded Odoo edition from a p-file manifest.
 
-Odoo reads the series from the version string before the first dot and silently
-skips a module whose series does not match the running one. A p-file that says
-'version': '1.0' on every edition therefore gives an uncomparable version:
-migration scripts cannot match it per edition, and --init/--update behave
-differently on 18.0 and 20.0 for no documented reason.
+A p-file is the source for every edition, so its manifest must not name one.
+Odoo adds the series itself when it loads the module, in adapt_version():
 
-The fix is a small #if-chain in the p-file -- the edition cannot be prefixed
-outside preprocess, so it is named there:
+    adapt_version('1.0.0')  ->  '18.0.1.0.0'   (on 18.0)
+                            ->  '20.0.1.0.0'   (on 20.0)
 
-    {
-        'name': 'M',
-        # Version = <Odoo series> + module version. Bump the module version in
-        # ALL branches.
-        # #if VERSION >= "20.0"
-        'version': '20.0.1.0',
-        # #elif VERSION == "19.0"
-        'version': '19.0.1.0',
-        # #else
-        'version': '18.0.1.0',
-        # #endif
-    }
+So the p-file -- and the .py expanded from it, which preprocess leaves alone --
+carries the plain module version. A literal prefix is not merely redundant:
 
-This script rewrites a p-file that has no such chain. It is a migration tool,
-NOT a gate: the gate is MANIFEST_VERSION in pfiles-check.py, which fails the
-build until the migration has been run.
+  * on its own edition adapt_version() leaves it alone, so the manifest just
+    repeats what Odoo would have added;
+  * on any other edition the string does not start with that series, so
+    adapt_version() prefixes it *again* -> '20.0.18.0.1.0.0', which fails its
+    version regex and raises ValueError. get_manifest() re-raises for an
+    installable module, so the whole registry load can fail.
+
+An `#if VERSION` chain is NOT the fix: it makes the p-file edition-specific,
+which is exactly what p-files exist to avoid. This script therefore *removes*
+the prefix and writes a single version line -- it does not write a chain.
+
+    # before
+    'version': '18.0.1.0.0',
+    # after
+    'version': '1.0.0',
 
 Usage:
     pfiles-manifest-version.py --repo .            # report what would change
     pfiles-manifest-version.py --repo . --check    # exit 1 if anything needs it
     pfiles-manifest-version.py --repo . --apply    # rewrite the p-files
-    pfiles-manifest-version.py --repo . --apply --series 14.0 18.0
 
-Editions: read from .pfiles-ci (branch-editions) or --series. The chain is
-written highest series first, so the >= comparison lands right.
+    # Series to recognise as an edition prefix. Default: .pfiles-ci editions,
+    # or the edition in the branch name. An unknown series is still caught when
+    # it matches the '<major>.<minor>.…' shape.
+    pfiles-manifest-version.py --repo . --series 14.0 18.0 20.0
+
+A p-file that already holds an #if VERSION chain is migrated too: the chain
+collapses into the single module version it was written to produce.
 
 Exit:
     0  nothing to migrate (or --apply completed)
@@ -61,13 +64,35 @@ EXCLUDED_DIRS = {".git", "__pycache__", ".tox", ".venv", "venv", "node_modules",
 VERSION_LINE_RE = re.compile(
     r"""(?P<indent>[ \t]*)['"]version['"]\s*:\s*(?P<quote>['"])(?P<value>[^'"]*)(?P=quote)""")
 
-# A manifest that already has a version chain must be left alone. Match the
-# preprocess directive that mentions VERSION, not the word "version" anywhere.
-VERSION_COND_RE = re.compile(r"""^[ \t]*#[ \t]*#[ \t]*(if|elif)\b.*\bVERSION\b""", re.MULTILINE)
+# A preprocess #if-chain around the version line. Both the '# #if' form used in
+# Python and the '<!-- #if -->' form used in XML are recognised; the chain is
+# only ever collapsed in a .p.py manifest.
+#
+# Not re.VERBOSE: the XML marker contains a space ('<!-- #if'), and verbose mode
+# would strip it and silently match the wrong thing.
+VERSION_COND_RE = re.compile(r"^[ \t]*(#|<!--)[ \t]*(#)?[ \t]*(if|elif)\b.*\bVERSION\b",
+                             re.MULTILINE)
+_DIRECTIVE = r"#[ \t]*#|<!--[ \t]*#?"
+COND_BLOCK_RE = re.compile(
+    r"(?P<start>^[ \t]*(?:" + _DIRECTIVE + r")[ \t]*(?:if|elif)\b.*\bVERSION\b.*?$)"
+    r".*?"
+    r"(^[ \t]*(?:" + _DIRECTIVE + r")[ \t]*endif\b.*?$)",
+    re.MULTILINE | re.DOTALL)
 
-# A module version is digits and dots. '1.0', '1.0.1'. Anything with a series
-# in it ('17.0.1.0') is migrated by taking the part after the edition.
+# A module version is digits and dots: '1.0', '1.0.1'.
 MODULE_VERSION_RE = re.compile(r"^\d+(\.\d+)*$")
+
+# '<major>.<minor>.<rest>' is the shape of an edition prefix -- two numbers is
+# not enough, because '1.0.0' has exactly that shape and is a plain module
+# version. The first number is the discriminator: an Odoo series major is at
+# least 8, a module version major is a small number that only grows with the
+# module. A value whose head IS one of the known series is always a prefix; an
+# unknown head is only treated as a prefix when it is large enough to be an
+# Odoo release. '14.0.3.1' is caught, '1.0.0' is left alone.
+EDITION_SHAPE_RE = re.compile(r"^(?P<series>\d+\.\d+)\.(?P<rest>\d+(?:\.\d+)*)$")
+MIN_SERIES_MAJOR = 8
+
+DEFAULT_SERIES_RE = re.compile(r"^(?P<series>\d+\.\d+)$")
 
 
 def pfiles(repo):
@@ -94,6 +119,25 @@ def read_series(repo):
     return series
 
 
+def branch_series(repo):
+    """The edition named by the current branch, or [].
+
+    A repo without .pfiles-ci still needs the migration, and the branch is the
+    one place the edition is already written down: '18.0' or 'pfiles/port-19-20'.
+    An ambiguous branch name (two editions in it) gives [] on purpose -- guessing
+    which one is meant is how the wrong series gets stripped.
+    """
+    try:
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
+                              capture_output=True, text=True)
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    found = DEFAULT_SERIES_RE.findall(proc.stdout)
+    return [found[0]] if len(found) == 1 else []
+
+
 def parse_series(values):
     """Validate --series values: '18.0' -- two numbers."""
     out = []
@@ -104,71 +148,66 @@ def parse_series(values):
     return out
 
 
-def sort_series(series):
-    """Highest series first -- the order the #if-chain must be written in."""
-    return sorted(set(series), key=lambda s: [int(p) for p in s.split(".")], reverse=True)
+def strip_series(value, series):
+    """The module version inside a version string, and what was stripped.
 
+    '1.0.0'         -> '1.0.0'   (nothing to strip -- major 1 is no series)
+    '1.0'           -> '1.0'
+    '18.0'          -> '1.0'     (a bare known series, no module version)
+    '18.0.1.0.0'    -> '1.0.0'   (known series)
+    '19.0.1.0'      -> '1.0'
+    '20.0.1.0.0'    -> '1.0.0'   (not in `series`, still edition-shaped)
+    '14.0.3.1'      -> '3.1'     (unknown but Odoo-plausible major)
 
-def module_version(value, series):
-    """The module part of an existing version, or '1.0'.
-
-    '1.0'           -> '1.0'          (no series: the whole thing is the module version)
-    '17.0'          -> '1.0'          (a bare series is not a module version)
-    '17.0.2.1'      -> '2.1'          (strip a series that is one of ours)
-    '18.0.1.0'      -> '1.0'
+    Returns (module_version, stripped_series_or_None).
     """
     value = value.strip()
     if not value:
-        return "1.0"
-    # A bare series ('17.0') is not a module version -- start from 1.0.
-    if value in series or re.match(r"^\d+\.\d+$", value):
-        return "1.0"
-    # A version whose first two parts name a known series: strip them.
-    parts = value.split(".")
-    if len(parts) >= 2:
-        head = ".".join(parts[:2])
-        if head in series:
-            remainder = ".".join(parts[2:])
-            return remainder or "1.0"
-    # Otherwise the whole value is the module version, series prefix or not.
+        return "1.0", None
+    if value in series:
+        return "1.0", value
+    shape = EDITION_SHAPE_RE.match(value)
+    if shape:
+        head = shape.group("series")
+        major = int(head.split(".")[0])
+        if head in series or major >= MIN_SERIES_MAJOR:
+            return shape.group("rest"), head
     if MODULE_VERSION_RE.match(value):
-        return value
-    return "1.0"
+        return value, None
+    return "1.0", None
 
 
-def build_chain(indent, quote, modver, series):
-    """The #if-chain as text -- one branch per series, highest first.
-
-    A branch per series, not a range: preprocess compares as strings, so
-    "9.0" > "10.0". An explicit == for every series cannot be fooled by that,
-    and the highest series carries the catch-all #else.
-    """
-    ordered = sort_series(series)
-    lines = ["%s# Version = <Odoo series> + module version. Bump the module version in ALL branches."
-             % indent]
-    lines.append('%s# #if VERSION == "%s"' % (indent, ordered[0]))
-    lines.append("%s'version': %s%s.%s%s," % (indent, quote, ordered[0], modver, quote))
-    for edition in ordered[1:]:
-        lines.append('%s# #elif VERSION == "%s"' % (indent, edition))
-        lines.append("%s'version': %s%s.%s%s," % (indent, quote, edition, modver, quote))
-    lines.append("%s# #else" % indent)
-    lines.append("%s'version': %s%s.%s%s," % (indent, quote, ordered[0], modver, quote))
-    lines.append("%s# #endif" % indent)
-    return "\n".join(lines)
+def single_line(indent, quote, modver):
+    """The replacement text: one plain version line."""
+    return "%s'version': %s%s%s," % (indent, quote, modver, quote)
 
 
 def plan(path, series):
-    """What would change in one p-file: (old_version, new_block) or None."""
+    """What would change in one p-file: (old, new_block, match) or None."""
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    if VERSION_COND_RE.search(text):
-        return None                       # already migrated -- idempotent
+
+    chain = COND_BLOCK_RE.search(text)
+    if chain is not None:
+        # An #if VERSION chain: collapse it to the version it produces for
+        # this p-file's default branch. Take the value from the LAST branch --
+        # that is the '#else' arm, which every preprocess build falls back to.
+        values = [m.group("value") for m in VERSION_LINE_RE.finditer(chain.group(0))]
+        if not values:
+            return None
+        modver, _ = strip_series(values[-1], series)
+        # Reuse the indentation and quote style of the first line in the chain.
+        first = VERSION_LINE_RE.search(chain.group(0))
+        block = single_line(first.group("indent"), first.group("quote"), modver)
+        return values[-1], block, chain
     match = VERSION_LINE_RE.search(text)
     if match is None:
-        return None                       # no version line to rewrite
+        return None
     old = match.group("value")
-    modver = module_version(old, series)
-    block = build_chain(match.group("indent"), match.group("quote"), modver, series)
+    modver, stripped = strip_series(old, series)
+    if stripped is None and modver == old:
+        return None                       # already a plain module version
+    block = single_line(match.group("indent"), match.group("quote"), modver)
     return old, block, match
 
 
@@ -203,10 +242,11 @@ def expand(repo, series):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Give the p-file manifest a version that carries the edition.")
+        description="Strip a hardcoded Odoo edition from p-file manifests.")
     ap.add_argument("--repo", default=".", help="repository to migrate (default: .)")
     ap.add_argument("--series", nargs="*", default=None,
-                    help="series to write the chain for (default: from .pfiles-ci)")
+                    help="editions to recognise as a prefix (default: .pfiles-ci, "
+                         "else the branch name)")
     ap.add_argument("--check", action="store_true",
                     help="exit 1 if any p-file needs migration")
     ap.add_argument("--apply", action="store_true",
@@ -217,11 +257,18 @@ def main(argv=None):
     if not os.path.isdir(repo):
         sys.exit("pfiles-manifest-version: %s is not a directory" % repo)
 
-    series = parse_series(args.series) if args.series else read_series(repo)
+    if args.series:
+        series = parse_series(args.series)
+    else:
+        series = read_series(repo) or branch_series(repo)
+    # An empty series list is workable: EDITION_SHAPE_RE catches the prefix by
+    # shape alone. It is only worth a note, not a failure -- a repo without
+    # .pfiles-ci and on a feature branch still needs its prefix removed.
     if not series:
-        sys.exit("pfiles-manifest-version: no series -- add 'editions: 18.0 20.0' to "
-                 ".pfiles-ci or pass --series")
-    series = sort_series(series)
+        print("pfiles-manifest-version: no series from .pfiles-ci or the branch -- "
+              "prefixes are recognised by shape (<major>.<minor>.<rest>) only",
+              file=sys.stderr)
+    series = sorted(set(series))
 
     todo = []
     for path in pfiles(repo):
@@ -230,14 +277,12 @@ def main(argv=None):
             todo.append((path, result))
 
     if not todo:
-        print("✓ every p-file manifest already carries a version chain "
-              "(%s)" % ", ".join(series))
+        print("✓ every p-file manifest already holds a plain module version")
         return 0
 
     for path, (old, block, _match) in todo:
         print("  %s  version '%s' ->" % (os.path.relpath(path, repo), old))
-        for line in block.splitlines():
-            print("      " + line)
+        print("      " + block.strip())
 
     if args.check or not args.apply:
         print("\n%d p-file(s) need migration. Run with --apply to rewrite them."
@@ -248,6 +293,10 @@ def main(argv=None):
         rewrite(path, block, match)
     print("\n%d p-file(s) rewritten." % len(todo))
 
+    if not series:
+        print("no series known -- the output was not regenerated; run "
+              "preprocess -D VERSION=<edition> yourself", file=sys.stderr)
+        return 0
     failures = expand(repo, series)
     if failures:
         print("%d file(s) failed to expand -- fix them before committing" % failures,

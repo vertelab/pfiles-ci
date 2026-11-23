@@ -211,15 +211,39 @@ jobs:
             exit 1
           fi
 
-      - name: 3b. Manifest without an Odoo prefix
+      - name: 3b. Manifest must not name an Odoo edition
         run: |
-          # Bara ett Odoo-UTGAVEPREFIX ar fel ('18.0.1.1.0'). Ett vanligt
-          # semantiskt versionsnummer ('1.1.0') ar ratt — adapt_version()
-          # lagger till prefixet. Regexen kraver darfor xx.0. som prefix.
+          # A p-file is the source for EVERY edition, so its version carries the
+          # plain module version ('1.0.0') and nothing else. Odoo adds the series
+          # itself in adapt_version() when it loads the module:
+          #
+          #     adapt_version('1.0.0') -> 18.0.1.0.0 on 18.0, 20.0.1.0.0 on 20.0
+          #
+          # A literal prefix is not just redundant: on another edition the string
+          # does not start with that series, so adapt_version() prefixes it AGAIN
+          # ('20.0.18.0.1.0.0'), which fails its version regex and raises
+          # ValueError -- and get_manifest() re-raises for an installable module,
+          # so the whole registry load fails.
+          #
+          # An '#if VERSION' chain in the p-file is equally wrong: it makes the
+          # p-file edition-specific, which is what p-files exist to avoid.
+          #
+          # pfiles-check.py owns the verdict (MANIFEST_VERSION); this step only
+          # adds the file annotation, and reports #if-chain versions too.
           status=0
           for m in $(git ls-files '*__manifest__.p.py'); do
-            if grep -qE "['\"]version['\"][[:space:]]*:[[:space:]]*['\"][0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" "$m"; then
-              echo "::error file=$m::version must be without an Odoo prefix (use '1.1.0', not '18.0.1.1.0')"
+            if grep -qE "^[[:space:]]*#+[[:space:]]*#[[:space:]]*(if|elif).*VERSION" "$m"; then
+              echo "::error file=$m::version must not be an '#if VERSION' chain -- write the plain module version, e.g. '1.0.0'"
+              status=1
+            fi
+          done
+          for m in $(git ls-files '*__manifest__.py'); do
+            # Edition-shaped: '<major>.<minor>.<rest>' with a major of 8 or more.
+            # The major is the discriminator -- '1.0.0' has the same shape and is
+            # a plain module version. Kept in step with MIN_SERIES_MAJOR in
+            # pfiles-check.py (the verdict) and pfiles-manifest-version.py.
+            if grep -qE "['\"]version['\"][[:space:]]*:[[:space:]]*['\"]([89]|[1-9][0-9]+)\.[0-9]+\.[0-9]+" "$m"; then
+              echo "::error file=$m::version names an Odoo edition -- write the plain module version, e.g. '1.0.0' (Odoo adds the series itself)"
               status=1
             fi
           done
