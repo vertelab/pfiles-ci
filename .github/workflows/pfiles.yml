@@ -251,8 +251,34 @@ jobs:
 
       - name: 4. Syntax check
         run: |
-          python -m compileall -q $(git ls-files '*.py' | xargs -r dirname | sort -u) \
-            || { echo "::error::py_compile failed"; exit 1; }
+          # Kompilera den EXPANDERADE katalogen, inte arbetstradet. En p-fil
+          # ar inte giltig Python forran preprocess har strippat
+          # '# #if VERSION'-kedjorna -- att kompilera kallan ger en
+          # IndentationError for varje sadan fil, trots att den genererade
+          # .py:n kompilerar. Expansionen fran steg 2 ar det Odoo faktiskt
+          # laddar, sa det ar den som ska granskas.
+          #
+          # Fallback: om expansionen saknas (enstaka steg kors om, eller en
+          # lokal korning utan steg 2) expandera forst. Ett saknat underlag
+          # ar ett miljofel, inte ett modulfel.
+          EXPAND_DIR="${PFILES_EXPAND_DIR:-/tmp/expand}"
+          if [ ! -d "$EXPAND_DIR" ] || [ -z "$(ls -A "$EXPAND_DIR" 2>/dev/null)" ]; then
+            echo "::notice::no expansion at $EXPAND_DIR -- expanding for $VERSION"
+            rm -rf "$EXPAND_DIR"
+            if ! python .github/pfiles-expand.py --repo . --version "$VERSION" --out "$EXPAND_DIR" --quiet; then
+              echo "::error::expansion failed -- environment error, not a module error"
+              exit 4
+            fi
+          fi
+          if [ -z "$(ls -A "$EXPAND_DIR" 2>/dev/null)" ]; then
+            # Inga p-filer i repot: kompilera kallan, men utan p-filerna.
+            echo "::notice::empty expansion -- compiling the source tree without p-files"
+            python -m compileall -q $(git ls-files '*.py' | grep -v '\.p\.py$' | xargs -r dirname | sort -u) \
+              || { echo "::error::py_compile failed"; exit 1; }
+          else
+            python -m compileall -q "$EXPAND_DIR" \
+              || { echo "::error::py_compile failed in the expansion"; exit 1; }
+          fi
           # .p.xml kontrolleras EFTER expansion (steg 2), inte som kalla
           git ls-files '*.xml' | grep -v '\.p\.xml$' | python - <<'PY'
           import sys, xml.etree.ElementTree as ET
