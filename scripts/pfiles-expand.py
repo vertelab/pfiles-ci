@@ -105,8 +105,17 @@ def main():
         # contain subdirectories that look like modules but are not.
         if "__manifest__.py" in files or "__manifest__.p.py" in files:
             dest = os.path.join(args.out, os.path.relpath(root, repo))
+            # p-files are NOT copied: they are the input to preprocess, not
+            # output, and they are not valid Python before it runs. Leaving
+            # them in the expansion directory made the syntax check compile
+            # them and report an IndentationError for every '# #if VERSION'
+            # chain -- 15 files in odoo-account alone. The generated .py is
+            # written below, from the p-file, into the same directory.
             shutil.copytree(root, dest, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                            ignore=shutil.ignore_patterns(
+                                "__pycache__", "*.pyc", "*.p.py", "*.p.xml",
+                                "*.p.js", "*.p.csv", "*.p.sh", "*.p.html",
+                                "*.p.htm"))
             copied += 1
             dirs[:] = []
 

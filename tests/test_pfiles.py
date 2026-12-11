@@ -540,6 +540,78 @@ class TestInstallClassification(unittest.TestCase):
                       % proc.stderr[-300:])
 
 
+class TestExpansionHasNoPfiles(unittest.TestCase):
+    """The expansion directory must hold output only, never p-files.
+
+    A p-file is not valid Python before preprocess runs: a '# #if VERSION'
+    chain leaves an 'if' with an empty body. The syntax check compiles the
+    expansion, so a copied-in p-file makes it report an IndentationError for
+    code that is correct by construction -- 15 files in odoo-account.
+    """
+
+    MODULE = {
+        "mod/__manifest__.py": "{'name': 'M', 'version': '1.0.0'}\n",
+        "mod/__manifest__.p.py": "{'name': 'M', 'version': '1.0.0'}\n",
+        "mod/__init__.py": "",
+        "mod/models/__init__.py": "",
+        "mod/models/x.p.py": (
+            "def f(op):\n"
+            "    # #if VERSION >= \"20.0\"\n"
+            "    if op in A:\n"
+            "    # #else\n"
+            "    if op in B:\n"
+            "    # #endif\n"
+            "        return 1\n"
+            "    return 0\n"
+        ),
+        "mod/models/x.py": (
+            "def f(op):\n"
+            "    if op in B:\n"
+            "        return 1\n"
+            "    return 0\n"
+        ),
+    }
+
+    def setUp(self):
+        self.repo = Repo(files=self.MODULE)
+        self.repo.commit("mod")
+        self.out = tempfile.mkdtemp(prefix="pfiles-expand-")
+
+    def tearDown(self):
+        self.repo.cleanup()
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def expand(self):
+        return subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS, "pfiles-expand.py"),
+             "--repo", self.repo.path, "--version", "18.0", "--out", self.out,
+             "--quiet"],
+            capture_output=True, text=True)
+
+    def test_no_pfile_in_output(self):
+        self.expand()
+        found = []
+        for root, _dirs, files in os.walk(self.out):
+            for name in files:
+                if ".p." in name:
+                    found.append(os.path.join(root, name))
+        self.assertEqual(found, [],
+                         "p-files copied into the expansion: %s" % found)
+
+    def test_generated_file_is_present(self):
+        self.expand()
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "mod/models/x.py")),
+                        "the generated .py must still be written")
+
+    def test_output_compiles(self):
+        self.expand()
+        proc = subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", self.out],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0,
+                         "expansion does not compile:\n%s" % proc.stdout)
+
+
 class TestNoSwedishInScripts(unittest.TestCase):
     """Source code and commits are English; UI strings are translated."""
 
