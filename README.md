@@ -137,13 +137,36 @@ where **no** module could be proved fails — the gate then achieved nothing.
 
 ### Pinned version
 
-Callers **pin** a version. That is deliberate: a change here does not reach
+Callers **pin** a tag. That is deliberate: a change here does not reach
 anyone until someone bumps, so a new version of the gate can be tried in one
 repo at a time.
 
 ```yaml
-uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v1
+uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v4
 ```
+
+The cost of pinning is drift: bump one caller and not the others, and the
+repos run different gates and behave differently. That is not a reason to
+stop pinning — it is a reason to make the bump mechanical.
+
+`scripts/pfiles-gate-version.py` does that. It reads the highest tag here and
+rewrites every caller to it:
+
+```bash
+# report drift, exit 1 if any
+pfiles-gate-version.py --gate /path/to/pfiles-ci --check
+
+# rewrite the callers' workflows, commit and push
+pfiles-gate-version.py --gate /path/to/pfiles-ci --apply --push
+```
+
+It rewrites both the `uses:` line and any comment naming a tag, so the file
+does not contradict itself. `@main` is treated as drift too — a caller that
+follows `main` is not pinned, and a broken commit here would reach it
+unreviewed.
+
+Run it after tagging. A release is not done until every caller is on the new
+tag and `--check` exits 0.
 
 ---
 
@@ -237,17 +260,27 @@ Change the scripts here, not in the calling repos.
 
 ```bash
 # 1. Edit scripts/ or .github/workflows/pfiles.yml
-# 2. Verify against a real repo before moving the tag
-# 3. Commit and tag
-git tag -f v1 && git push --force origin v1
+# 2. Run the tests
+python3 -m unittest discover -s tests
+# 3. Verify against a real repo before tagging
+# 4. Commit, tag, push the tag
+git add -A && git commit -m "..."
+git tag -a v5 -m "v5: what changed and why"
+git push origin main v5
+# 5. Move every caller to the new tag
+scripts/pfiles-gate-version.py --gate . --apply --push
+# 6. Confirm nothing is left behind
+scripts/pfiles-gate-version.py --gate . --check
 ```
 
-**`v1` is a moving tag.** Callers that pin `@v1` pick up the fix on their next
-run. A repo that wants to freeze points at a fixed tag (`@v1.3.0`) or a
-commit SHA.
+**Tags are immutable.** A tag is a reviewed copy; retagging it changes what
+already-merged commits in the calling repos were judged by, with no commit
+in those repos to show it happened. A fix gets a new number.
 
-The safety net is that `odoo-crm` runs this workflow on every change — a
-broken version shows up there first.
+**Every caller moves in the same release.** Step 5 is not optional. Tagging
+without bumping the callers means the fix reaches nobody; bumping some and
+not others means the repos run different gates. `--check` exiting 0 is the
+definition of a finished release.
 
 ### What must NOT live here
 
@@ -268,7 +301,9 @@ scripts/pfiles-editions.py     reads .pfiles-ci, builds the matrix
 scripts/pfiles-expand.py       expands per edition into its own directory
 scripts/pfiles-install.sh      installs a module, separates ENV from MODULE
 scripts/pfiles-sync.py         measures and repairs drift between branches
-tests/test_pfiles.py           36 tests, no pytest required
+scripts/pfiles-gate-version.py moves every caller to the latest tag
+tests/test_pfiles.py           61 tests, no pytest required
+tests/test_gate_version.py     3 tests for the tag bump
 ```
 
 ## Tests
