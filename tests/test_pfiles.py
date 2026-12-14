@@ -781,6 +781,40 @@ class TestManifestStepReadsTheVersionLine(unittest.TestCase):
                          "whole-file grep is back -- it fails legitimate data branches")
 
 
+class TestScriptsComeFromThePinnedRef(unittest.TestCase):
+    """A caller pins the WORKFLOW; the scripts it fetches must be the same commit.
+
+    This was the bug that made every fix in scripts/ inert. A caller writes
+    `uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v6`, so the v6
+    workflow runs -- and then each job fetched the gate scripts with
+    `ref: ${{ inputs.ref || 'v1' }}`. No caller passes inputs.ref, so the v1
+    scripts ran under the v6 workflow: the install classification, the
+    diagnostic probes, the XML check -- all of it was the old code.
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+
+    def body(self):
+        with open(self.WORKFLOW, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_no_literal_tag_pin_for_the_scripts(self):
+        self.assertNotIn("inputs.ref || 'v1'", self.body(),
+                         "scripts fetched from a hard-coded tag, not the pinned commit")
+        self.assertNotIn("inputs.ref || 'v5'", self.body())
+
+    def test_scripts_follow_the_workflow_sha(self):
+        self.assertIn("job.workflow_sha", self.body())
+        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 4,
+                         "all four script-fetch steps must use the same ref")
+
+    def test_lint_ignores_only_the_known_actionlint_gap(self):
+        with open(os.path.join(os.path.dirname(HERE), ".github/workflows/test.yml"),
+                  encoding="utf-8") as fh:
+            lint = fh.read()
+        self.assertIn("property \"workflow_sha\" is not defined", lint)
+
+
 class TestInstallJobChecksOutItsEdition(unittest.TestCase):
     """installation (20.0) must test the 20.0 branch, not the triggering one.
 

@@ -62,11 +62,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The scripts must come from the SAME COMMIT as this workflow file -- not
+      # from a tag written in here. The default used to be a literal 'v1', and
+      # that is why a fix in pfiles-ci could look applied and solve nothing: a
+      # caller pins `uses: .../pfiles.yml@v6`, so the v6 WORKFLOW runs, and then
+      # every step below fetched the v1 SCRIPTS. Each fix in scripts/ was inert
+      # for every caller that did not pass inputs.ref -- and no caller does.
+      #
+      # job.workflow_sha is the commit SHA of the workflow file that defines
+      # this job: the reusable one, at the tag the caller pinned. That is what
+      # we want. It is not available on GitHub Enterprise Server, so there the
+      # fallback is the default branch.
       - name: Fetch the gate scripts
         uses: actions/checkout@v4
         with:
           repository: vertelab/pfiles-ci
-          ref: ${{ inputs.ref || 'v1' }}
+          ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
           path: .pfiles-ci-src
           sparse-checkout: scripts
           persist-credentials: false
@@ -119,7 +130,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: vertelab/pfiles-ci
-          ref: ${{ inputs.ref || 'v1' }}
+          ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
           path: .pfiles-ci-src
           sparse-checkout: scripts
           persist-credentials: false
@@ -156,7 +167,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: vertelab/pfiles-ci
-          ref: ${{ inputs.ref || 'v1' }}
+          ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
           path: .pfiles-ci-src
           sparse-checkout: scripts
           persist-credentials: false
@@ -412,7 +423,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: vertelab/pfiles-ci
-          ref: ${{ inputs.ref || 'v1' }}
+          ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
           path: .pfiles-ci-src
           sparse-checkout: scripts
           persist-credentials: false

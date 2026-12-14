@@ -38,7 +38,15 @@ jobs:
         # produces zero jobs and no check run, so nothing points at the file.
         run: |
           bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint -color .github/workflows/*.yml
+          # job.workflow_sha is a real github-actions context property for
+          # reusable workflows (the SHA of the reusable workflow file, so the
+          # scripts can be fetched from the same commit as the workflow the
+          # caller pinned). actionlint 1.7.12 does not know it yet -- the
+          # upstream PR is still a draft -- so it is ignored here and nowhere
+          # else, deliberately narrow.
+          ./actionlint -color \
+            -ignore 'property "workflow_sha" is not defined' \
+            .github/workflows/*.yml
 
       - name: Run the tests
         run: python3 tests/test_pfiles.py
