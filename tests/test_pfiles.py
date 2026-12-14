@@ -659,7 +659,34 @@ class TestInstallScriptClassifiesTheRightThing(unittest.TestCase):
         body = self.read()
         self.assertIn("ett Python-paket saknas", body)
         # The culprit must be named from the addons roots, not guessed.
-        self.assertIn("for root in \"$addons\" $PFILES_EXTRA_ADDONS", body)
+        self.assertIn("for root in $ADDON_ROOTS", body)
+
+    def test_colon_separated_addons_roots_are_split(self):
+        # PFILES_EXTRA_ADDONS is COLON-separated. 'for root in $VAR' splits on
+        # whitespace only, so the list arrived as one token and never matched a
+        # traceback path -- the culprit was found but never named.
+        body = self.read()
+        self.assertIn("ADDON_ROOTS=", body)
+        self.assertIn("${PFILES_EXTRA_ADDONS//:/ }", body)
+
+    def test_naming_the_culprit_survives_a_non_matching_grep(self):
+        # set -o pipefail + a grep that matches nothing exits the script before
+        # it classifies anything, which showed up as rc=1 and no verdict.
+        body = self.read()
+        for probe in ("while parsing /", "File \"", "ModuleNotFoundError"):
+            line = next(l for l in body.splitlines() if probe in l and "grep -oE" in l)
+            self.assertIn("|| true", line,
+                          "unguarded grep under pipefail: %s" % line.strip())
+
+    def test_error_inside_a_dependency_names_the_dependency(self):
+        # Odoo installs the whole chain, so a broken view in a dependency fails
+        # every module above it -- each of which used to get its own failure
+        # annotation and its own mail. crm_campaign_product failed for a <gantt>
+        # view that lives in crm_campaign_addons.
+        body = self.read()
+        self.assertIn("felet ligger i BERENDET", body)
+        # A real path, not the prose in "Error while parsing or validating view".
+        self.assertIn("while parsing /[^: ]+", body)
 
     def test_edition_shaped_manifest_version_names_its_owner(self):
         # A manifest version like '1.0.0.0' fails Odoo's version regex and can

@@ -130,6 +130,7 @@ Gate 5 distinguishes three outcomes:
 | **OK** | The module installed | No |
 | **MODULE** | Odoo started, the module failed to load | **Yes** — code defect |
 | **ENV** | Odoo/DB/dependency could not start | No, but counted and named |
+| **MODULE (owner named)** | A data file in a *dependency* is broken | **Yes** — but the message names the dependency |
 
 A missing dependency must not send the developer looking inside their own
 module. The job reports how many of the total were proved, and an edition
@@ -146,11 +147,18 @@ is that module's fault:
 | `ModuleNotFoundError` raised from `y/...` | same thing, different traceback shape | ENV, names `y` and the package |
 | `y` is `uninstallable` in the registry | `y` inherited a defect from something it needs | ENV, names `y` |
 | `Invalid view type`, `xpath cannot be located`, `ValueError` in `x`'s own files | the module's code is wrong | **MODULE** |
+| `Invalid view type`, `xpath cannot be located` in `y`'s files | a dependency's code is wrong, and `x` sits above it | **MODULE**, names `y` |
 
 Getting this wrong is not cosmetic. When a missing Python package inside
 `partner_builtwith` was reported as a defect in `crm_builtwith`, the developer
 was sent to read their own code — which was correct — and CI mailed about a
 module that was never broken.
+
+The last row matters for the mail: Odoo installs the whole dependency chain, so
+one broken view in a dependency fails every module above it. Each of them used
+to get its own failure annotation, so one defect produced a mail per dependent
+module. The edition still fails (the chain really is uninstallable), but the
+message now names the file to open.
 
 ### Gate 5 tests the edition it names
 

@@ -234,6 +234,13 @@ if [ -n "${PFILES_EXTRA_ADDONS:-}" ]; then
 fi
 addons_path="$addons_path,$OCB_SRC/addons,$OCB_SRC/odoo/addons"
 
+# The roots a module directory can live under, one per word. PFILES_EXTRA_ADDONS
+# is COLON-separated; 'for root in $VAR' splits on whitespace only, so without
+# this the whole list arrives as one token and never matches a frame path.
+# That is why naming the culprit silently did nothing.
+ADDON_ROOTS="$addons${PFILES_EXTRA_ADDONS:+:${PFILES_EXTRA_ADDONS//:/ }}"
+ADDON_ROOTS="${ADDON_ROOTS//:/ }"
+
 logfile="$work/odoo.log"
 set +e
 PYTHONPATH="$ODOO_PYPATH" "$PYTHON" "$OCB_SRC/odoo-bin" \
@@ -365,8 +372,8 @@ fi
 # The gate reported crm_builtwith as a broken module and mailed about it;
 # the actual fault was a missing pip package in the environment.
 if grep -qF 'because an external dependency is not met' "$logfile"; then
-  ext="$(grep -oE 'external dependency is not met: [^\"]*' "$logfile" | head -1 | sed 's/.*met: *//' | cut -c1-120)"
-  owner="$(grep -oE 'Unable to install module "[^"]+"' "$logfile" | head -1 | sed 's/.*"\(.*\)"/\1/')"
+  ext="$(grep -oE 'external dependency is not met: [^\"]*' "$logfile" | head -1 | sed 's/.*met: *//' | cut -c1-120 || true)"
+  owner="$(grep -oE 'Unable to install module "[^"]+"' "$logfile" | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
   tail -20 "$logfile" >&2
   if [ -n "$owner" ] && [ "$owner" != "$MODNAME" ]; then
     env_fail "$MODNAME kan inte installeras i $VERSION for att BERENDET $owner saknar en extern dependency ($ext) — felet ligger i beroendet, inte i $MODNAME (miljofel)"
@@ -379,8 +386,8 @@ fi
 # fails, which raises ValueError and can fail the WHOLE registry load. The
 # traceback then points at the innocent module under test.
 if grep -qE "Invalid version '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'" "$logfile"; then
-  badver="$(grep -oE "Invalid version '[^']+'" "$logfile" | head -1 | sed "s/Invalid version '\(.*\)'/\1/")"
-  badmod="$(grep -oE 'Module [A-Za-z0-9_]+: invalid manifest' "$logfile" | head -1 | sed 's/Module \(.*\):.*/\1/')"
+  badver="$(grep -oE "Invalid version '[^']+'" "$logfile" | head -1 | sed "s/Invalid version '\(.*\)'/\1/" || true)"
+  badmod="$(grep -oE 'Module [A-Za-z0-9_]+: invalid manifest' "$logfile" | head -1 | sed 's/Module \(.*\):.*/\1/' || true)"
   tail -25 "$logfile" >&2
   env_fail "manifestet for '${badmod:-ett beroende}' har versionen '$badver' som Odoo inte kan lasa i $VERSION (serien far inte sta i manifestet — Odoo lagger den till sjalv). Felet ligger i ${badmod:-beroendet}, inte i $MODNAME (miljofel)"
 fi
@@ -396,23 +403,50 @@ if grep -qE "could not connect|Connection refused|password authentication failed
 fi
 
 if grep -qE "CRITICAL.*Failed to (load|initialize) (registry|database)|Failed to initialize database" "$logfile"; then
-  # A ModuleNotFoundError raised from ANOTHER module's source is an
-  # environment error: the package is missing, not the code under test.
-  # crm_builtwith in odoo-crm 20.0 died this way — Odoo got as far as loading
-  # partner_builtwith, whose tools/builtwith.py does `from builtwith import ...`.
-  # The trace names crm_builtwith's job, not the missing pip package, so the
-  # gate mailed about a module that was never the problem.
+  # A data-file error raised while loading ANOTHER module's file is that
+  # module's defect, not the module under test. Odoo installs the whole
+  # dependency chain, so a broken view in a dependency fails every module
+  # above it -- and each of them used to get its own failure annotation and
+  # its own mail. crm_campaign_product failed for an <gantt> view that lives
+  # in crm_campaign_addons.
+  #
+  # MODULE still fails the edition (the chain really is uninstallable), but
+  # the message names the owner so the developer reads the right file.
+  # Match only a real path ("while parsing /x/y.xml"), not the prose in
+  # "Error while parsing or validating view". And tolerate no match: with
+  # `set -o pipefail` a non-matching grep would otherwise exit the script
+  # before it classified anything.
+  owner="$(grep -oE 'while parsing /[^: ]+\.[a-z]+' "$logfile" | tail -1 | sed 's|while parsing ||' || true)"
+  if [ -n "$owner" ]; then
+    for root in $ADDON_ROOTS; do
+      [ -n "$root" ] || continue
+      case "$owner" in
+        "$root"/*)
+          rel="${owner#$root/}"
+          owner="${rel%%/*}"
+          break
+          ;;
+      esac
+    done
+    case "$owner" in
+      /*) owner="" ;;  # still an absolute path: not under a known root
+    esac
+  fi
+  if [ -n "$owner" ] && [ "$owner" != "$MODNAME" ]; then
+    tail -30 "$logfile" >&2
+    mod_fail "$MODNAME kunde inte installeras i $VERSION: felet ligger i BERENDET $owner (se filen i tracen ovan), inte i $MODNAME"
+  fi
   if grep -qE 'ModuleNotFoundError|ImportError' "$logfile"; then
-    imp="$(grep -oE "(ModuleNotFoundError|ImportError): .*" "$logfile" | head -1 | cut -c1-140)"
+    imp="$(grep -oE "(ModuleNotFoundError|ImportError): .*" "$logfile" | head -1 | cut -c1-140 || true)"
     # Which module owns the frame that raised? Odoo's own source is one answer
     # (an OCB gap, not ours), a sibling module is the other. Take the LAST
     # traceback frame that lives under an addons root, and name the directory
     # just below that root. Matching on '/addons/' alone is not enough: the
     # extra addons roots (PFILES_EXTRA_ADDONS) ARE module directories, so their
     # frames look like '<root>/<module>/...' with no '/addons/' in them.
-    frame_file="$(grep -oE 'File "[^"]+\.py"' "$logfile" | tail -1 | sed 's/File "//; s/"$//')"
+    frame_file="$(grep -oE 'File "[^"]+\.py"' "$logfile" | tail -1 | sed 's/File "//; s/"$//' || true)"
     culprit=""
-    for root in "$addons" $PFILES_EXTRA_ADDONS; do
+    for root in $ADDON_ROOTS; do
       [ -n "$root" ] || continue
       case "$frame_file" in
         "$root"/*)
