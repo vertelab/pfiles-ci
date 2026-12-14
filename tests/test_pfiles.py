@@ -781,6 +781,33 @@ class TestManifestStepReadsTheVersionLine(unittest.TestCase):
                          "whole-file grep is back -- it fails legitimate data branches")
 
 
+class TestGate3bOnlyChecksGeneratedManifests(unittest.TestCase):
+    """A hand-written manifest has no p-source and must keep the edition prefix.
+
+    Gate 3b's second loop failed nine hand-written modules whose versions were
+    right for the kind of module they are ('18.0.1.0.0'). pfiles-check.py --
+    the verdict -- skips them explicitly: "a hand-written manifest is not our
+    business".
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+
+    def step(self):
+        with open(self.WORKFLOW, encoding="utf-8") as fh:
+            body = fh.read()
+        start = body.index("3b. Manifest must not name an Odoo edition")
+        return body[start:body.index("exit $status", start)]
+
+    def test_generated_manifests_only(self):
+        step = self.step()
+        self.assertIn('[ -f "${m%.py}.p.py" ] || continue', step,
+                      "the second loop must skip hand-written manifests")
+
+    def test_it_still_catches_a_generated_manifest_naming_an_edition(self):
+        step = self.step()
+        self.assertIn("version names an Odoo edition", step)
+
+
 class TestScriptsComeFromThePinnedRef(unittest.TestCase):
     """A caller pins the WORKFLOW; the scripts it fetches must be the same commit.
 

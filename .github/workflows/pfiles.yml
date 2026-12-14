@@ -265,6 +265,13 @@ jobs:
             fi
           done
           for m in $(git ls-files '*__manifest__.py'); do
+            # Only manifests GENERATED from a p-file. A hand-written module has
+            # no p-source and uses the edition-prefixed form (18.0.x.y.z) --
+            # that is correct for it, and pfiles-check.py leaves it alone
+            # ("a hand-written manifest is not our business"). This loop did
+            # not, so it failed nine hand-written modules whose versions were
+            # right for the kind of module they are.
+            [ -f "${m%.py}.p.py" ] || continue
             # Edition-shaped: '<major>.<minor>.<rest>' with a major of 8 or more.
             # The major is the discriminator -- '1.0.0' has the same shape and is
             # a plain module version. Kept in step with MIN_SERIES_MAJOR in
