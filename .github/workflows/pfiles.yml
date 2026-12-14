@@ -232,9 +232,25 @@ jobs:
           # adds the file annotation, and reports #if-chain versions too.
           status=0
           for m in $(git ls-files '*__manifest__.p.py'); do
-            if grep -qE "^[[:space:]]*#+[[:space:]]*#[[:space:]]*(if|elif).*VERSION" "$m"; then
-              echo "::error file=$m::version must not be an '#if VERSION' chain -- write the plain module version, e.g. '1.0.0'"
-              status=1
+            # Only the VERSION line matters. A p-file manifest legitimately uses
+            # '# #if VERSION' elsewhere -- most commonly in 'data:' to pick
+            # security/ir.access.csv for 20.0 and ir.model.access.csv before it.
+            # Grepping the whole file for any #if VERSION therefore failed every
+            # module that adapts its data list, while its version was perfectly
+            # correct (crm_enrich_crawlai had version '1.1.0' and a 20.0 data
+            # branch, and was reported as a version error seven times).
+            #
+            # Take the line that defines 'version' and ask whether THAT line is
+            # conditional. pfiles-check.py owns the verdict (MANIFEST_VERSION);
+            # this step only adds the file annotation.
+            vline=$(grep -nE "^[[:space:]]*['\"]version['\"][[:space:]]*:" "$m" | head -1 | cut -d: -f1)
+            if [ -n "$vline" ]; then
+              start=$(( vline > 3 ? vline - 3 : 1 ))
+              if sed -n "${start},${vline}p" "$m" \
+                   | grep -qE "^[[:space:]]*#+[[:space:]]*#[[:space:]]*(if|elif).*VERSION"; then
+                echo "::error file=$m::version must not be an '#if VERSION' chain -- write the plain module version, e.g. '1.0.0'"
+                status=1
+              fi
             fi
           done
           for m in $(git ls-files '*__manifest__.py'); do

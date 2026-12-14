@@ -748,6 +748,39 @@ class TestXmlGate(unittest.TestCase):
         self.assertNotIn("| python - <<", body)
 
 
+class TestManifestStepReadsTheVersionLine(unittest.TestCase):
+    """Gate 3b must look at the version line, not the whole manifest.
+
+    A p-file manifest legitimately uses '# #if VERSION' in 'data:' to pick
+    security/ir.access.csv on 20.0 and ir.model.access.csv before it. The old
+    step grepped the whole file for any '#if VERSION' and reported a version
+    error -- seven modules in odoo-crm were failed this way while their
+    versions were correct.
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+
+    def body(self):
+        with open(self.WORKFLOW, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_locates_the_version_line(self):
+        self.assertIn('version[\'\\"]', self.body())
+        self.assertIn("vline", self.body())
+
+    def test_it_does_not_grep_the_whole_file(self):
+        # The signature of the defect: 'git ls-files ... do' followed by a
+        # whole-file grep for #if VERSION.
+        body = self.body()
+        start = body.index("3b. Manifest must not name an Odoo edition")
+        end = body.index("exit $status", start)
+        step = body[start:end]
+        self.assertIn("vline", step, "the version line must be located explicitly")
+        self.assertNotIn('if grep -qE "^[[:space:]]*#+[[:space:]]*#[[:space:]]*(if|elif).*VERSION" "$m"',
+                         step,
+                         "whole-file grep is back -- it fails legitimate data branches")
+
+
 class TestInstallJobChecksOutItsEdition(unittest.TestCase):
     """installation (20.0) must test the 20.0 branch, not the triggering one.
 
