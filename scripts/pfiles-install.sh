@@ -52,6 +52,15 @@ log()  { echo "pfiles-install: $*" >&2; }
 env_fail() { echo "pfiles-install: ENV: $*" >&2; exit 4; }
 mod_fail() { echo "pfiles-install: MODULE: $*" >&2; exit 6; }
 
+# The interpreter that runs odoo-bin. In CI this is the setup-python that the
+# workflow pip-installed Odoo's dependencies into, so 'python3' is right. In a
+# local run against a pfile venv it is NOT: PATH gives the system python,
+# which lacks babel and decorator, so `odoo-bin --version` crashes and the
+# script reports "wrong edition would run" for a tree that is perfectly fine.
+# Set PFILES_PYTHON to the venv's python for local runs.
+PYTHON="${PFILES_PYTHON:-python3}"
+command -v "$PYTHON" >/dev/null || env_fail "interpreter '$PYTHON' not found (set PFILES_PYTHON)"
+
 # --- Odoo source ----------------------------------------------------------
 
 OCB_SRC="${PFILES_OCB_SRC:-}"
@@ -105,7 +114,7 @@ fi
 
 # --- hard version assertion ----------------------------------------------
 # Without it the whole step can run 18.0 and report 20.0 errors that never existed.
-actual="$(PYTHONPATH="$ODOO_PYPATH" python3 "$OCB_SRC/odoo-bin" --version 2>&1 | tail -1 || true)"
+actual="$(PYTHONPATH="$ODOO_PYPATH" "$PYTHON" "$OCB_SRC/odoo-bin" --version 2>&1 | tail -1 || true)"
 series="$(printf '%s' "$actual" | grep -oE '[0-9]{2}\.0' | head -1 || true)"
 if [ "$series" != "$VERSION" ]; then
   env_fail "wrong edition would run: asked for $VERSION, got '${series:-unknown}' ($actual)"
@@ -227,7 +236,7 @@ addons_path="$addons_path,$OCB_SRC/addons,$OCB_SRC/odoo/addons"
 
 logfile="$work/odoo.log"
 set +e
-PYTHONPATH="$ODOO_PYPATH" python3 "$OCB_SRC/odoo-bin" \
+PYTHONPATH="$ODOO_PYPATH" "$PYTHON" "$OCB_SRC/odoo-bin" \
   --addons-path="$addons_path" \
   --db_host=127.0.0.1 --db_port=5432 \
   --db_user="$DB_USER" --db_password="$DB_PASS" \
@@ -244,7 +253,7 @@ if [ "$rc" -eq 0 ]; then
   # stallet for att lita pa sista raden: odoo-bin shell skriver en banner och
   # kan skriva varningar efter svaret, sa `tail -1` kan ge en varning som
   # state. Det gjorde att ett falskt gront slank igenom pa en runner.
-  state="$(PYTHONPATH="$ODOO_PYPATH" python3 "$OCB_SRC/odoo-bin" shell \
+  state="$(PYTHONPATH="$ODOO_PYPATH" "$PYTHON" "$OCB_SRC/odoo-bin" shell \
       --db_host=127.0.0.1 --db_port=5432 --db_user="$DB_USER" --db_password="$DB_PASS" \
       -d "$DB" --no-http 2>/dev/null <<PYSTATE || true
 print("PFILES_STATE=" + (env['ir.module.module'].search([('name','=','$MODNAME')]).state or 'missing'))
@@ -269,24 +278,58 @@ PYSTATE
     # beroenden pa plats betyder att modulen sjalv ar trasig (t.ex. en vy som
     # inte kan laddas) och da ar MODULE ratt svar.
     if [ "$state" = "uninstallable" ]; then
-      deps_ok="$(PYTHONPATH="$ODOO_PYPATH" python3 "$OCB_SRC/odoo-bin" shell \
+      # Tva olika saker gor en modul 'uninstallable', och bara en av dem ar
+      # modulens eget fel:
+      #
+      #   1. ett beroende SAKNAS (finns inte i addons-path)
+      #   2. ett beroende FINNS men ar sjalvt oinstallerbart (trasig manifest,
+      #      saknad Python-modul) — da arver modulen felet
+      #
+      # Den forsta versionen av den har kontrollen fragade bara om beroendena
+      # hade en RAD i ir.module.module. Ett beroende som finns men sjalvt ar
+      # 'uninstallable' svarade da 'inga saknade' — och modulen anklagades for
+      # ett fel som lag i en ANNAN modul. Det var sa crm_builtwith rapporterades
+      # som trasig i 20.0: partner_builtwith (i odoo-base) finns, men importerar
+      # Python-paketet 'builtwith' som inte ar installerat, sa den ar
+      # oinstallerbar och drar med sig crm_builtwith.
+      #
+      # Vi fragar darfor efter bade namn och state, och skiljer pa:
+      #   saknas helt          -> ENV (beroendet ar inte pa addons-path)
+      #   finns men trasigt     -> ENV, men NAMNGER beroendet som orsak
+      #   finns och ar frisk    -> MODULE (modulen sjalv kan inte laddas)
+      deps_info="$(PYTHONPATH="$ODOO_PYPATH" "$PYTHON" "$OCB_SRC/odoo-bin" shell \
           --db_host=127.0.0.1 --db_port=5432 --db_user="$DB_USER" --db_password="$DB_PASS" \
           -d "$DB" --no-http 2>/dev/null <<PYDEPS || true
 m = env['ir.module.module'].search([('name','=','$MODNAME')])
 deps = m.dependencies_id.mapped('name')
-have = set(env['ir.module.module'].search([('name','in',deps)]).mapped('name'))
-missing = sorted(set(deps) - have)
-print("PFILES_MISSING=" + (",".join(missing) if missing else "NONE"))
+rows = {r.name: r.state for r in env['ir.module.module'].search([('name','in',deps)])}
+missing = sorted(d for d in deps if d not in rows)
+# Ett beroende ar 'broken' om det finns men inte kan installeras eller redan
+# ar kjort i botten. 'uninstallable' ar det starka fallet; 'to remove' raknas
+# ocksa, eftersom modulen da aldrig kan na 'installed'.
+broken = sorted('%s(%s)' % (d, s) for d, s in rows.items()
+                if s in ('uninstallable', 'to remove'))
+print('PFILES_MISSING=' + (','.join(missing) if missing else 'NONE'))
+print('PFILES_BROKEN=' + (','.join(broken) if broken else 'NONE'))
 PYDEPS
 )"
-      deps_ok="$(printf '%s\n' "$deps_ok" | grep -o 'PFILES_MISSING=.*' | head -1 | cut -d= -f2)"
-      if [ -n "$deps_ok" ] && [ "$deps_ok" != "NONE" ]; then
+      missing="$(printf '%s\n' "$deps_info" | grep -o 'PFILES_MISSING=.*' | head -1 | cut -d= -f2)"
+      broken="$(printf '%s\n' "$deps_info" | grep -o 'PFILES_BROKEN=.*' | head -1 | cut -d= -f2)"
+      if [ -n "$missing" ] && [ "$missing" != "NONE" ]; then
         tail -20 "$logfile" >&2
-        env_fail "$MODNAME ar oinstallerbar i $VERSION — saknade beroenden: $deps_ok (miljofel)"
+        env_fail "$MODNAME ar oinstallerbar i $VERSION — saknade beroenden: $missing (miljofel)"
       fi
-      # Alla beroenden finns: modulen ar trasig, inte miljon.
+      if [ -n "$broken" ] && [ "$broken" != "NONE" ]; then
+        # Beroendet finns men ar sjalvt oinstallerbart. Modulen ar INTE
+        # bevisat trasig — den arver ett fel som ligger nagon annanstans, och
+        # det ar dit utvecklaren ska. Att klassa det som MODULE skickar dem
+        # att leta i sin egen kod, vilket ar precis vad som hande.
+        tail -30 "$logfile" >&2
+        env_fail "$MODNAME ar oinstallerbar i $VERSION for att ett BERGENDE ar oinstallerbart: $broken — felet ligger i beroendet, inte i $MODNAME (miljofel)"
+      fi
+      # Alla beroenden finns och ar friska: modulen ar trasig, inte miljon.
       tail -40 "$logfile" >&2
-      mod_fail "$MODNAME ar oinstallerbar i $VERSION trots att beroendena finns — modulen kan inte laddas"
+      mod_fail "$MODNAME ar oinstallerbar i $VERSION trots att beroendena finns och ar friska — modulen kan inte laddas"
     fi
     tail -40 "$logfile" >&2
     mod_fail "$MODNAME installerades inte i $VERSION (state='$state')"
@@ -310,6 +353,38 @@ if grep -qF 'But the latter module is not available' "$logfile"; then
   env_fail "dependency '${missing:-unknown}' is not on the addons path -- add it with PFILES_EXTRA_ADDONS (environment error, not a module error)"
 fi
 
+# An unmet EXTERNAL dependency (a Python package or a binary named in
+# 'external_dependencies') is also an environment error. Odoo refuses to
+# install the module, and the message names the module -- which makes it look
+# like a module defect even though the fix is `pip install`.
+#
+# This is what happened to crm_builtwith and crm_allabolag in odoo-crm 20.0:
+#    odoo.exceptions.UserError: Unable to install module "partner_builtwith"
+#    because an external dependency is not met: External dependency builtwith
+#    not installed
+# The gate reported crm_builtwith as a broken module and mailed about it;
+# the actual fault was a missing pip package in the environment.
+if grep -qF 'because an external dependency is not met' "$logfile"; then
+  ext="$(grep -oE 'external dependency is not met: [^\"]*' "$logfile" | head -1 | sed 's/.*met: *//' | cut -c1-120)"
+  owner="$(grep -oE 'Unable to install module "[^"]+"' "$logfile" | head -1 | sed 's/.*"\(.*\)"/\1/')"
+  tail -20 "$logfile" >&2
+  if [ -n "$owner" ] && [ "$owner" != "$MODNAME" ]; then
+    env_fail "$MODNAME kan inte installeras i $VERSION for att BERENDET $owner saknar en extern dependency ($ext) — felet ligger i beroendet, inte i $MODNAME (miljofel)"
+  fi
+  env_fail "$MODNAME saknar en extern dependency i $VERSION: $ext — installera den (pip/systempaket), det ar ett miljofel, inte en trasig modul"
+fi
+
+# A manifest that names an edition in its version is unreadable to Odoo on any
+# OTHER edition: adapt_version() prefixes the series again and the version regex
+# fails, which raises ValueError and can fail the WHOLE registry load. The
+# traceback then points at the innocent module under test.
+if grep -qE "Invalid version '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'" "$logfile"; then
+  badver="$(grep -oE "Invalid version '[^']+'" "$logfile" | head -1 | sed "s/Invalid version '\(.*\)'/\1/")"
+  badmod="$(grep -oE 'Module [A-Za-z0-9_]+: invalid manifest' "$logfile" | head -1 | sed 's/Module \(.*\):.*/\1/')"
+  tail -25 "$logfile" >&2
+  env_fail "manifestet for '${badmod:-ett beroende}' har versionen '$badver' som Odoo inte kan lasa i $VERSION (serien far inte sta i manifestet — Odoo lagger den till sjalv). Felet ligger i ${badmod:-beroendet}, inte i $MODNAME (miljofel)"
+fi
+
 # Tell environment errors from module errors. A module that cannot load
 # typically gives KeyError/ParseError/ValueError with the module name in the
 # trace, and Odoo gets as far as starting the registry. An environment error
@@ -321,6 +396,42 @@ if grep -qE "could not connect|Connection refused|password authentication failed
 fi
 
 if grep -qE "CRITICAL.*Failed to (load|initialize) (registry|database)|Failed to initialize database" "$logfile"; then
+  # A ModuleNotFoundError raised from ANOTHER module's source is an
+  # environment error: the package is missing, not the code under test.
+  # crm_builtwith in odoo-crm 20.0 died this way — Odoo got as far as loading
+  # partner_builtwith, whose tools/builtwith.py does `from builtwith import ...`.
+  # The trace names crm_builtwith's job, not the missing pip package, so the
+  # gate mailed about a module that was never the problem.
+  if grep -qE 'ModuleNotFoundError|ImportError' "$logfile"; then
+    imp="$(grep -oE "(ModuleNotFoundError|ImportError): .*" "$logfile" | head -1 | cut -c1-140)"
+    # Which module owns the frame that raised? Odoo's own source is one answer
+    # (an OCB gap, not ours), a sibling module is the other. Take the LAST
+    # traceback frame that lives under an addons root, and name the directory
+    # just below that root. Matching on '/addons/' alone is not enough: the
+    # extra addons roots (PFILES_EXTRA_ADDONS) ARE module directories, so their
+    # frames look like '<root>/<module>/...' with no '/addons/' in them.
+    frame_file="$(grep -oE 'File "[^"]+\.py"' "$logfile" | tail -1 | sed 's/File "//; s/"$//')"
+    culprit=""
+    for root in "$addons" $PFILES_EXTRA_ADDONS; do
+      [ -n "$root" ] || continue
+      case "$frame_file" in
+        "$root"/*)
+          rel="${frame_file#$root/}"
+          culprit="${rel%%/*}"
+          ;;
+      esac
+    done
+    # OCB frames mean the Python package is missing from the OCB install.
+    case "$frame_file" in
+      "$OCB_SRC"/*) culprit="" ;;
+    esac
+    if [ -n "$culprit" ] && [ "$culprit" != "$MODNAME" ]; then
+      tail -30 "$logfile" >&2
+      env_fail "$MODNAME kunde inte laddas i $VERSION for att $culprit saknar ett Python-paket ($imp) — felet ligger i $culprit, inte i $MODNAME (miljofel, installera paketet)"
+    fi
+    tail -30 "$logfile" >&2
+    env_fail "$MODNAME kunde inte laddas i $VERSION: ett Python-paket saknas ($imp) — det ar ett miljofel, inte en trasig modul"
+  fi
   tail -40 "$logfile" >&2
   mod_fail "$MODNAME could not be loaded in $VERSION (rc=$rc) -- see the trace above"
 fi

@@ -135,6 +135,59 @@ A missing dependency must not send the developer looking inside their own
 module. The job reports how many of the total were proved, and an edition
 where **no** module could be proved fails — the gate then achieved nothing.
 
+The classification is only worth something if it is **specific**. These four
+cases all print a message naming the module under test, and only the last one
+is that module's fault:
+
+| What the log says | Real cause | Classified as |
+|---|---|---|
+| `You try to install module "x" that depends on module "y". But the latter module is not available` | `y` is not on the addons path | ENV, names `y` |
+| `Unable to install module "y" ... external dependency is not met` | a pip/system package `y` needs is missing | ENV, names `y` and the package |
+| `ModuleNotFoundError` raised from `y/...` | same thing, different traceback shape | ENV, names `y` and the package |
+| `y` is `uninstallable` in the registry | `y` inherited a defect from something it needs | ENV, names `y` |
+| `Invalid view type`, `xpath cannot be located`, `ValueError` in `x`'s own files | the module's code is wrong | **MODULE** |
+
+Getting this wrong is not cosmetic. When a missing Python package inside
+`partner_builtwith` was reported as a defect in `crm_builtwith`, the developer
+was sent to read their own code — which was correct — and CI mailed about a
+module that was never broken.
+
+### Gate 5 tests the edition it names
+
+The `installation (N.0)` leg checks out **its own edition branch**, not the
+branch that triggered the workflow:
+
+```yaml
+ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || matrix.edition }}
+```
+
+A bare `actions/checkout` takes the triggering branch, so a push to 18.0 ran
+the 18.0 tree in all three matrix legs. The 20.0 leg then reported failures
+for modules that **do not exist on 20.0 at all**, and three editions' worth of
+mail described one tree. A step after the checkout refuses to continue if the
+branch is not the one the matrix claims, so a wrong ref fails loudly instead
+of being read as a broken module three steps later.
+
+A pull request is the exception: there the point is to test the PR's own code,
+so the ref is `head.sha`, and the step instead asserts that the PR targets the
+edition this leg tests (`github.base_ref`).
+
+### Local runs name their own interpreter
+
+`pfiles-install.sh` runs `odoo-bin` with `$PYTHON`, which defaults to `python3`.
+CI is right: `setup-python` is the interpreter the workflow pip-installed
+Odoo's dependencies into. A local run against a pfile venv is **not**: PATH
+gives the system python, which lacks `babel`/`decorator`, so `odoo-bin
+--version` crashes and the script reports *"wrong edition would run"* for a
+tree that is perfectly fine.
+
+```bash
+PFILES_PYTHON=/opt/odoo/pfile/20.0/venv/bin/python \
+PFILES_OCB_SRC=/opt/odoo/pfile/20.0/src \
+PFILES_DB_FRESH=1 \
+  .github/pfiles-install.sh 20.0 /tmp/expand/module module
+```
+
 ### Pinned version
 
 Callers **pin** a tag. That is deliberate: a change here does not reach

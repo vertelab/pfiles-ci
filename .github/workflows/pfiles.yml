@@ -344,13 +344,52 @@ jobs:
       # halva installationer och falls for fel som inte ar dess eget.
       PFILES_DB_FRESH: "1"
     steps:
+      # Check out THE EDITION'S OWN BRANCH, not the branch the workflow was
+      # triggered from.
+      #
+      # This is the whole point of the matrix: installation (20.0) must test
+      # the 20.0 code. A bare checkout gets the triggering branch -- a push to
+      # 18.0 therefore ran the 18.0 tree in all three jobs, and the 20.0 job
+      # reported failures for modules that do not even exist on 20.0
+      # (linkedin_contacts, crm_sni, crm_website_campaign, crm_campaign_vrtl).
+      # The result was three editions' worth of mail about one tree.
+      #
+      # A pull request is the exception: there the point is to test the PR's
+      # own code, as the edition it targets. So the ref is the PR head, while
+      # the edition (and thus VERSION, OCB branch and safety data format)
+      # still comes from the matrix.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || matrix.edition }}
           fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Prove the tree is the edition it claims
+        run: |
+          # A wrong or missing ref must fail here, loudly, and never be read
+          # three steps later as a broken module.
+          expected="${{ matrix.edition }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # The PR's own commit is checked out (detached), so the branch
+            # name says nothing. What must hold is that the PR targets the
+            # edition this leg tests.
+            target="${{ github.base_ref }}"
+            if [ "$target" != "$expected" ]; then
+              echo "::error::installation ($expected) ran for a PR against '$target' -- the matrix and the target disagree"
+              exit 1
+            fi
+            echo "PR ${{ github.event.pull_request.head.sha }} tested as $expected"
+          else
+            actual="$(git rev-parse --abbrev-ref HEAD)"
+            echo "checked out: $actual (expected $expected)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::installation ($expected) checked out '$actual' -- refusing to test the wrong tree"
+              exit 1
+            fi
+          fi
 
       - name: Fetch the gate scripts
         uses: actions/checkout@v4

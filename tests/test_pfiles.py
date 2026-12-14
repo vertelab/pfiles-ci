@@ -612,6 +612,100 @@ class TestExpansionHasNoPfiles(unittest.TestCase):
                          "expansion does not compile:\n%s" % proc.stdout)
 
 
+class TestInstallScriptClassifiesTheRightThing(unittest.TestCase):
+    """The install gate must blame the environment for environment faults.
+
+    The bug that motivated these tests: a module was reported MODULE (a code
+    defect) when the actual cause was a missing Python package inside a
+    *dependency*. The developer was sent to look in their own module, and CI
+    mailed about a module that was never broken.
+    """
+
+    SCRIPT = os.path.join(SCRIPTS, "pfiles-install.sh")
+
+    def read(self):
+        with open(self.SCRIPT, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_python_interpreter_is_configurable(self):
+        # A local run against a pfile venv must be able to name its own
+        # interpreter; the default stays python3 for CI.
+        self.assertIn('PYTHON="${PFILES_PYTHON:-python3}"', self.read())
+
+    def test_every_odoo_invocation_uses_that_interpreter(self):
+        body = self.read()
+        # No bare `python3 "$OCB_SRC/odoo-bin"` may survive: that is the call
+        # that reported "wrong edition would run" for a healthy tree, because
+        # PATH gave a python without babel/decorator.
+        self.assertNotIn('python3 "$OCB_SRC/odoo-bin"', body)
+        self.assertIn('"$PYTHON" "$OCB_SRC/odoo-bin"', body)
+
+    def test_external_dependency_is_an_environment_error(self):
+        # Odoo's message names the module, which makes it look like a module
+        # defect even though the fix is `pip install`.
+        body = self.read()
+        self.assertIn("because an external dependency is not met", body)
+        self.assertIn("saknar en extern dependency", body)
+
+    def test_broken_dependency_is_an_environment_error(self):
+        # A dependency that EXISTS but is itself 'uninstallable' used to pass
+        # the "all dependencies present" check, so the module under test was
+        # blamed for a defect in a sibling.
+        body = self.read()
+        self.assertIn("PFILES_BROKEN=", body)
+        self.assertIn("BERGENDE ar oinstallerbart", body)
+
+    def test_missing_python_package_is_an_environment_error(self):
+        body = self.read()
+        self.assertIn("ett Python-paket saknas", body)
+        # The culprit must be named from the addons roots, not guessed.
+        self.assertIn("for root in \"$addons\" $PFILES_EXTRA_ADDONS", body)
+
+    def test_edition_shaped_manifest_version_names_its_owner(self):
+        # A manifest version like '1.0.0.0' fails Odoo's version regex and can
+        # take down the whole registry load; the traceback points at whatever
+        # module happened to be under test.
+        body = self.read()
+        self.assertIn("Invalid version '[0-9]+", body)
+        self.assertIn("serien far inte sta i manifestet", body)
+
+
+class TestInstallJobChecksOutItsEdition(unittest.TestCase):
+    """installation (20.0) must test the 20.0 branch, not the triggering one.
+
+    A bare actions/checkout gets the branch that triggered the workflow, so a
+    push to 18.0 ran the 18.0 tree in all three matrix legs. The 20.0 leg then
+    reported failures for modules that do not exist on 20.0 at all
+    (linkedin_contacts, crm_sni, crm_website_campaign, crm_campaign_vrtl) --
+    three editions of failure mail about one tree.
+    """
+
+    WORKFLOW = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+
+    def setUp(self):
+        with open(self.WORKFLOW, encoding="utf-8") as fh:
+            self.text = fh.read()
+        # The install job is the last job in the file.
+        self.install = self.text[self.text.index("\n  install:"):]
+
+    def test_install_job_selects_the_matrix_edition(self):
+        self.assertIn("matrix.edition", self.install)
+        self.assertIn("ref: ${{", self.install)
+
+    def test_install_job_proves_the_ref(self):
+        # A wrong or unavailable ref must fail loudly, not be read as a broken
+        # module three steps later.
+        self.assertIn("Prove the tree is the edition it claims", self.install)
+        self.assertIn("refusing to test the wrong tree", self.install)
+
+    def test_pull_request_still_tests_the_pull_request(self):
+        # A PR must run its own code. The SHA, not the branch name: a checkout
+        # of a branch ref is detached, so comparing rev-parse output to the
+        # edition would fail every PR.
+        self.assertIn("pull_request.head.sha", self.install)
+        self.assertIn("github.base_ref", self.install)
+
+
 class TestNoSwedishInScripts(unittest.TestCase):
     """Source code and commits are English; UI strings are translated."""
 
