@@ -684,7 +684,7 @@ class TestInstallScriptClassifiesTheRightThing(unittest.TestCase):
         # annotation and its own mail. crm_campaign_product failed for a <gantt>
         # view that lives in crm_campaign_addons.
         body = self.read()
-        self.assertIn("felet ligger i BERENDET", body)
+        self.assertIn("felet ligger i BEROENDET", body)
         # A real path, not the prose in "Error while parsing or validating view".
         self.assertIn("while parsing /[^: ]+", body)
 

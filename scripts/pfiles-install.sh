@@ -376,7 +376,7 @@ if grep -qF 'because an external dependency is not met' "$logfile"; then
   owner="$(grep -oE 'Unable to install module "[^"]+"' "$logfile" | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
   tail -20 "$logfile" >&2
   if [ -n "$owner" ] && [ "$owner" != "$MODNAME" ]; then
-    env_fail "$MODNAME kan inte installeras i $VERSION for att BERENDET $owner saknar en extern dependency ($ext) — felet ligger i beroendet, inte i $MODNAME (miljofel)"
+    env_fail "$MODNAME kan inte installeras i $VERSION for att BEROENDET $owner saknar en extern dependency ($ext) — felet ligger i beroendet, inte i $MODNAME (miljofel)"
   fi
   env_fail "$MODNAME saknar en extern dependency i $VERSION: $ext — installera den (pip/systempaket), det ar ett miljofel, inte en trasig modul"
 fi
@@ -434,7 +434,7 @@ if grep -qE "CRITICAL.*Failed to (load|initialize) (registry|database)|Failed to
   fi
   if [ -n "$owner" ] && [ "$owner" != "$MODNAME" ]; then
     tail -30 "$logfile" >&2
-    mod_fail "$MODNAME kunde inte installeras i $VERSION: felet ligger i BERENDET $owner (se filen i tracen ovan), inte i $MODNAME"
+    mod_fail "$MODNAME kunde inte installeras i $VERSION: felet ligger i BEROENDET $owner (se filen i tracen ovan), inte i $MODNAME"
   fi
   if grep -qE 'ModuleNotFoundError|ImportError' "$logfile"; then
     imp="$(grep -oE "(ModuleNotFoundError|ImportError): .*" "$logfile" | head -1 | cut -c1-140 || true)"
