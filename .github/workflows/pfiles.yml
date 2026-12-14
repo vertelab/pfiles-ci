@@ -273,6 +273,9 @@ jobs:
           if [ -z "$(ls -A "$EXPAND_DIR" 2>/dev/null)" ]; then
             # Inga p-filer i repot: kompilera kallan, men utan p-filerna.
             echo "::notice::empty expansion -- compiling the source tree without p-files"
+            # Word splitting is the point here: compileall takes a list of
+            # directories. shellcheck wants it said out loud (SC2046).
+            # shellcheck disable=SC2046
             python -m compileall -q $(git ls-files '*.py' | grep -v '\.p\.py$' | xargs -r dirname | sort -u) \
               || { echo "::error::py_compile failed"; exit 1; }
           else
@@ -280,26 +283,24 @@ jobs:
               || { echo "::error::py_compile failed in the expansion"; exit 1; }
           fi
           # .p.xml kontrolleras EFTER expansion (steg 2), inte som kalla
-          git ls-files '*.xml' | grep -v '\.p\.xml$' | python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          bad = []
-          for f in (line.strip() for line in sys.stdin if line.strip()):
-              try:
-                  ET.parse(f)
-              except ET.ParseError as e:
-                  bad.append(f"{f}: {e}")
-          print("\n".join(bad))
-          sys.exit(1 if bad else 0)
-          PY
+          #
+          # Filnamnen skickas som argument, inte via stdin. `python - <<'PY'`
+          # anvander samma deskriptor som heredocen, sa en pipe in i python
+          # skrivs OVER av skriptkroppen -- och kontrollen fick tom indata och
+          # godkande precis allt. shellcheck varnade for det (SC2259).
+          git ls-files '*.xml' | grep -v '\.p\.xml$' | tr '\n' '\0' \
+            | xargs -0 -r python .github/pfiles-xmlcheck.py
 
       - name: Summary
         if: always()
         run: |
-          echo "### pfiles — kontroll ($VERSION)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- preprocess: $(preprocess --version 2>&1 | head -1)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- p-filer: $(git ls-files '*.p.*' | wc -l)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- vitlista: $(git ls-files '.pfiles-allow')" >> "$GITHUB_STEP_SUMMARY"
-          echo "- editions in .pfiles-ci: ${{ needs.editions.outputs.list }}" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### pfiles — kontroll ($VERSION)"
+            echo "- preprocess: $(preprocess --version 2>&1 | head -1)"
+            echo "- p-filer: $(git ls-files '*.p.*' | wc -l)"
+            echo "- vitlista: $(git ls-files '.pfiles-allow')"
+            echo "- editions in .pfiles-ci: ${{ needs.editions.outputs.list }}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------
   # Kontroll 5 — installation per utgava.
@@ -464,7 +465,7 @@ jobs:
           for r in ${{ needs.editions.outputs.deps }}; do
             fetch_dep "$r" "${{ matrix.edition }}"
           done
-          echo "::notice::deps: $(ls .deps 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
+          echo "::notice::deps: $(find .deps -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null | cut -c1-200)"
 
           # OCB:s Python-beroenden maste finnas, annars kraschar `odoo-bin
           # --version` pa t.ex. babel och versionen blir "okant" — vilket
@@ -613,10 +614,12 @@ jobs:
           # "gront" nar 9 av 17 moduler aldrig kom fram ar inte arlig — den
           # doljer att tackningen ar ofullstandig.
           total=${#mods[@]}
-          echo "### pfiles — ${{ matrix.edition }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- moduler: $total" >> "$GITHUB_STEP_SUMMARY"
-          echo "- installerade: $ok_count" >> "$GITHUB_STEP_SUMMARY"
-          echo "- not tested (environment errors): $((total - ok_count - mod_fail))" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### pfiles — ${{ matrix.edition }}"
+            echo "- moduler: $total"
+            echo "- installerade: $ok_count"
+            echo "- not tested (environment errors): $((total - ok_count - mod_fail))"
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$env_fail" -ne 0 ]; then
             echo "::warning::$ok_count av $total moduler installerades. Ej provade (miljofel):$env_list — tackningen ar ofullstandig, inte gront"
           fi
@@ -643,12 +646,16 @@ jobs:
           # Skriv ut vilka moduler som faktiskt godkandes. Utan listan gar det
           # inte att se skillnad pa "modulen ar frisk" och "modulen provades
           # aldrig" — och en grind som inte gar att granska ar inte en grind.
-          echo "Godkanda moduler (${ok_count}):" >> "$GITHUB_STEP_SUMMARY"
-          for d in "${mods[@]}"; do echo "- $(basename "$d")" >> "$GITHUB_STEP_SUMMARY"; done
+          {
+            echo "Godkanda moduler (${ok_count}):"
+            for d in "${mods[@]}"; do echo "- $(basename "$d")"; done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summary
         if: always()
         run: |
-          echo "### pfiles — installation (${{ matrix.edition }})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- moduler: $(find /tmp/expand -name __manifest__.py 2>/dev/null | wc -l)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- OCB: ${{ matrix.edition }} (shallow)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### pfiles — installation (${{ matrix.edition }})"
+            echo "- moduler: $(find /tmp/expand -name __manifest__.py 2>/dev/null | wc -l)"
+            echo "- OCB: ${{ matrix.edition }} (shallow)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -697,6 +697,57 @@ class TestInstallScriptClassifiesTheRightThing(unittest.TestCase):
         self.assertIn("serien far inte sta i manifestet", body)
 
 
+class TestXmlGate(unittest.TestCase):
+    """Gate 4's XML half must actually read the files it was given.
+
+    It used to be a heredoc in the workflow ('python - <<PY') fed by a pipe.
+    The heredoc shares stdin, so the script body overrode the pipe: the check
+    received an empty list and approved everything. shellcheck flagged it
+    (SC2259) and the lint step failed on every run, which meant the tests
+    after it never ran either.
+    """
+
+    SCRIPT = os.path.join(SCRIPTS, "pfiles-xmlcheck.py")
+
+    def run_check(self, *files):
+        return subprocess.run([sys.executable, self.SCRIPT] + list(files),
+                              capture_output=True, text=True)
+
+    def test_a_valid_file_passes(self):
+        tmp = tempfile.mkdtemp(prefix="pfiles-xml-")
+        try:
+            good = os.path.join(tmp, "a.xml")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("<odoo><data/></odoo>")
+            self.assertEqual(self.run_check(good).returncode, 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_broken_file_fails_and_is_named(self):
+        tmp = tempfile.mkdtemp(prefix="pfiles-xml-")
+        try:
+            bad = os.path.join(tmp, "b.xml")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("<odoo><data>")   # unclosed
+            proc = self.run_check(bad)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("b.xml", proc.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_no_files_is_an_error_not_a_pass(self):
+        # The whole defect was a check that inspected nothing and went green.
+        self.assertEqual(self.run_check().returncode, 2)
+
+    def test_workflow_feeds_files_as_arguments(self):
+        wf = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+        with open(wf, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("pfiles-xmlcheck.py", body)
+        # And nothing feeds python a script over the same stdin it reads from.
+        self.assertNotIn("| python - <<", body)
+
+
 class TestInstallJobChecksOutItsEdition(unittest.TestCase):
     """installation (20.0) must test the 20.0 branch, not the triggering one.
 
