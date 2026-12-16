@@ -842,6 +842,38 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
         self.assertIn("property \"workflow_sha\" is not defined", lint)
 
 
+class TestInstallableFalseIsNotADefect(unittest.TestCase):
+    """A module that declares installable=False is a decision, not a defect.
+
+    Odoo records it as state='uninstallable' -- the same state a broken
+    module gets -- so the state alone cannot tell them apart. Five modules in
+    odoo-account (empty on this edition, or not ported yet) were failed on all
+    three editions.
+    """
+
+    SCRIPT = os.path.join(SCRIPTS, "pfiles-install.sh")
+
+    def body(self):
+        with open(self.SCRIPT, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_reads_the_manifest(self):
+        self.assertIn("PFILES_INSTALLABLE=", self.body())
+        self.assertIn("installable", self.body())
+
+    def test_it_skips_rather_than_fails(self):
+        body = self.body()
+        self.assertIn("SKIPPED:", body)
+        self.assertIn("exit 0", body)
+
+    def test_the_check_comes_before_the_dependency_probe(self):
+        # The manifest is the cheaper and more direct answer; asking about
+        # dependencies first would still blame the module.
+        body = self.body()
+        self.assertLess(body.index("PFILES_INSTALLABLE="),
+                        body.index("PFILES_BROKEN="))
+
+
 class TestInstallJobChecksOutItsEdition(unittest.TestCase):
     """installation (20.0) must test the 20.0 branch, not the triggering one.
 

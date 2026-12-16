@@ -285,6 +285,36 @@ PYSTATE
     # beroenden pa plats betyder att modulen sjalv ar trasig (t.ex. en vy som
     # inte kan laddas) och da ar MODULE ratt svar.
     if [ "$state" = "uninstallable" ]; then
+      # A module that DECLARES 'installable': False is not a defect. It says
+      # so on purpose: it is empty on this edition (its only view became
+      # standard, the model it extends is gone), or it is not ported yet.
+      # Odoo records exactly that as state='uninstallable' -- the same state
+      # a broken module gets -- so the state alone cannot tell them apart.
+      #
+      # Ask the manifest instead. A module that declares itself not
+      # installable has nothing to prove, and failing the edition for it
+      # reports a decision as a defect. Five modules in odoo-account were
+      # failed this way on all three editions.
+      declared="$(PYTHONPATH="$ODOO_PYPATH" "$PYTHON" - "$MODDIR" <<'PYDECL' || true
+import ast, os, sys
+root = sys.argv[1]
+for name in ("__manifest__.py", "__manifest__.p.py"):
+    path = os.path.join(root, name)
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = ast.literal_eval(fh.read())
+        except Exception:
+            continue
+        print("PFILES_INSTALLABLE=" + ("False" if data.get("installable") is False else "True"))
+        break
+PYDECL
+)"
+      declared="$(printf '%s\n' "$declared" | grep -o 'PFILES_INSTALLABLE=.*' | head -1 | cut -d= -f2)"
+      if [ "$declared" = "False" ]; then
+        log "SKIPPED: $MODNAME deklarerar installable=False i $VERSION -- inget att installera"
+        exit 0
+      fi
       # Tva olika saker gor en modul 'uninstallable', och bara en av dem ar
       # modulens eget fel:
       #
