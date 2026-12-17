@@ -494,10 +494,27 @@ jobs:
               "https://github.com/$slug.git" ".deps/$dir" 2>/dev/null \
               || { echo "::warning::kunde inte hamta $slug ($branch)"; return 0; }
           }
-          # Standardberoenden plus det repot sjalv deklarerar i .pfiles-ci.
+          # Standardberoenden plus de repon modulerna beror pa. Listan ar
+          # BERAKNAD ur modulernas 'depends' (pfiles-editions.py), inte
+          # handskriven -- en handskriven lista glider isar nar en modul lags
+          # till.
           fetch_dep odoo-base "${{ matrix.edition }}"
           for r in ${{ needs.editions.outputs.deps }}; do
             fetch_dep "$r" "${{ matrix.edition }}"
+          done
+
+          # Ett beroende kan sjalvt bero pa en modul i ett TREDJE repo:
+          # ai_agent_core (odoo-ai) beror pa web_pwa_push (odoo-web), och
+          # inget manifest i det har repot namner det. derive_deps ser bara
+          # det har repots moduler, sa den listan racker inte. Utoka i en
+          # loop: las de hamtade reponas manifest och hamta deras depots
+          # depots. Kedjan ar kort -- tre varv racker.
+          for _round in 1 2 3; do
+            extra="$(python3 .github/pfiles-deps.py --repo . --deps-dir .deps 2>/dev/null | tr '\n' ' ')"
+            [ -z "$extra" ] && break
+            for r in $extra; do
+              fetch_dep "$r" "${{ matrix.edition }}"
+            done
           done
           echo "::notice::deps: $(find .deps -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null | cut -c1-200)"
 

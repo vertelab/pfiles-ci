@@ -584,6 +584,67 @@ class TestSyncModules(unittest.TestCase):
         self.assertNotIn("old_name/", files)
 
 
+class TestDerivedDeps(unittest.TestCase):
+    """deps: is computed from the modules' own 'depends', not hand-written.
+
+    A hand-written list drifts the moment a module is added: odoo-account had
+    a commented-out deps line with wrong names, so 40+ modules reported ENV
+    ('dependency X is not on the addons path') and were never proved.
+    """
+
+    def setUp(self):
+        self.repo = Repo(branches=("18.0",))
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def _mod(self, name, depends):
+        self.repo.write("%s/__manifest__.py" % name,
+                        "{'name': %r, 'depends': %r}\n" % (name, depends))
+
+    def test_a_dependency_in_another_repo_is_found(self):
+        self._mod("mine", ["base", "account_asset_management"])
+        repos, unknown = editions_mod.derive_deps(self.repo.path)
+        self.assertIn("OCA/account-financial-tools", repos)
+        self.assertEqual(unknown, [])
+
+    def test_a_module_in_this_repo_is_not_a_dependency(self):
+        self._mod("mine", ["base", "sibling"])
+        self._mod("sibling", ["base"])
+        repos, unknown = editions_mod.derive_deps(self.repo.path)
+        self.assertEqual(repos, [])
+
+    def test_a_core_module_is_not_a_dependency(self):
+        self._mod("mine", ["base", "mail", "sale"])
+        repos, unknown = editions_mod.derive_deps(self.repo.path)
+        self.assertEqual(repos, [])
+
+    def test_an_unknown_module_is_reported_not_guessed(self):
+        # 'unknown' needs a known Odoo core: without one every core module
+        # (base, mail, ...) would be reported too, burying the real ones.
+        self._mod("mine", ["base", "some_module_nobody_knows"])
+        repos, unknown = editions_mod.derive_deps(self.repo.path, ocb_dirs={"base"})
+        self.assertEqual(repos, [])
+        self.assertIn("some_module_nobody_knows", unknown)
+
+    def test_without_an_ocb_tree_nothing_is_reported_unknown(self):
+        self._mod("mine", ["base", "mail"])
+        repos, unknown = editions_mod.derive_deps(self.repo.path)
+        self.assertEqual(repos, [])
+        self.assertEqual(unknown, [])
+
+    def test_a_p_file_manifest_is_read_too(self):
+        self.repo.write("mine/__manifest__.p.py",
+                        "{'name': 'mine', 'depends': ['base', 'mis_builder']}\n")
+        repos, _ = editions_mod.derive_deps(self.repo.path)
+        self.assertIn("OCA/mis-builder", repos)
+
+    def test_vertelab_prefix_is_normalised(self):
+        self.assertEqual(editions_mod.normalise_repo("vertelab/odoo-ai"), "odoo-ai")
+        self.assertEqual(editions_mod.normalise_repo("OCA/account-reconcile"),
+                         "OCA/account-reconcile")
+
+
 class TestExpand(unittest.TestCase):
     """Expansion output naming and the module copy."""
 
