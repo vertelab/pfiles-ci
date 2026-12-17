@@ -54,11 +54,11 @@ jobs:
       list: ${{ steps.set.outputs.list }}
       deps: ${{ steps.set.outputs.deps }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -74,7 +74,7 @@ jobs:
       # we want. It is not available on GitHub Enterprise Server, so there the
       # fallback is the default branch.
       - name: Fetch the gate scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: vertelab/pfiles-ci
           ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
@@ -118,16 +118,16 @@ jobs:
     needs: editions
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Fetch the gate scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: vertelab/pfiles-ci
           ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
@@ -155,16 +155,16 @@ jobs:
     needs: editions
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Fetch the gate scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: vertelab/pfiles-ci
           ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
@@ -393,12 +393,12 @@ jobs:
       # own code, as the edition it targets. So the ref is the PR head, while
       # the edition (and thus VERSION, OCB branch and safety data format)
       # still comes from the matrix.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || matrix.edition }}
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -427,7 +427,7 @@ jobs:
           fi
 
       - name: Fetch the gate scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: vertelab/pfiles-ci
           ref: ${{ inputs.ref || job.workflow_sha || 'main' }}
