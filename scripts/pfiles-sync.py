@@ -8,10 +8,13 @@ file living on only one branch.
 
 Two modes:
 
-  --check   report drift: p-files missing on a branch, or present on several
-            branches with different content. Exit 1 on drift.
+  --check   report drift: p-files missing on a branch, p-files with different
+            content, and whole MODULES missing on a branch. Exit 1 on drift.
   --apply   repair the drift: copy each p-file to the branches that lack it,
-            and update the ones holding older content.
+            update the ones holding older content, copy a module that exists
+            only on the source branch WHOLE, and remove a module that is not
+            on the source branch (a rename is the old name gone and the new
+            name added).
 
 Which branch is the source when content differs cannot be decided
 automatically -- that is a human judgement. --apply therefore requires
@@ -32,6 +35,7 @@ Exit codes:
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -79,6 +83,29 @@ def pfiles_on(repo, branch):
             if line.strip().endswith(tuple(".p" + e for e in EXTENSIONS))}
 
 
+def modules_on(repo, branch):
+    """Module directories on the branch: those holding a manifest.
+
+    A module is a directory with a __manifest__.py or __manifest__.p.py. The
+    manifest is what makes it a module -- a stray directory with a p-file is
+    not.
+    """
+    out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch)).stdout
+    mods = set()
+    for line in out.splitlines():
+        path = line.strip()
+        if path.endswith("/__manifest__.py") or path.endswith("/__manifest__.p.py"):
+            mods.add(path.split("/")[0])
+    return mods
+
+
+def module_files(repo, branch, module):
+    """Every file in the module directory on the branch, as relative paths."""
+    out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch),
+              module).stdout
+    return sorted(l.strip() for l in out.splitlines() if l.strip())
+
+
 def blob(repo, branch, path):
     """The file's content on the branch, or None if absent."""
     proc = git(repo, "show", "%s:%s" % (ref(repo, branch), path), check=False)
@@ -86,7 +113,22 @@ def blob(repo, branch, path):
 
 
 def check(repo, branches):
-    """Return {'missing': {branch: [files]}, 'diverged': [{'path', 'branches'}]}."""
+    """Return the drift between the edition branches.
+
+    Three kinds, because they need different repairs:
+
+      missing_files   p-files that exist on some branch but not on another
+      diverged        the same p-file with different content on two branches
+      missing_modules a whole MODULE that exists on some branch but not on
+                      another -- a module added on one branch, or renamed
+                      there (the old name is then a module that should go)
+
+    The module list is the outer question: a module that is absent on a
+    branch is not a handful of missing files, it is a module that was never
+    carried over. Repairing only its p-files (what --apply used to do) left a
+    broken half-module behind: the generated files came along, the README,
+    the __init__.py and every hand-written file did not.
+    """
     per_branch = {b: pfiles_on(repo, b) for b in branches}
     union = set()
     for files in per_branch.values():
@@ -107,7 +149,18 @@ def check(repo, branches):
         if len(set(contents.values())) > 1:
             diverged.append({"path": path, "branches": sorted(contents)})
 
+    modules = {b: modules_on(repo, b) for b in branches}
+    all_modules = set()
+    for mods in modules.values():
+        all_modules |= mods
+    missing_modules = {}
+    for b in branches:
+        absent = sorted(all_modules - modules[b])
+        if absent:
+            missing_modules[b] = absent
+
     return {"missing": missing, "diverged": diverged,
+            "missing_modules": missing_modules,
             "editions": branches,
             "counts": {b: len(per_branch[b]) for b in branches}}
 
@@ -125,6 +178,19 @@ def apply(repo, branches, source, push):
     for b in branches:
         src_files |= pfiles_on(repo, b)
     changed = {}
+
+    # A MODULE that exists on the source branch and not on another is copied
+    # whole -- every file, not just its p-files. Copying only the p-files and
+    # their expansion left a half module behind: the generated files arrived,
+    # the README, the __init__.py and every hand-written file did not, and the
+    # module could not be imported (its __init__ imports a package whose
+    # __init__.py was never copied).
+    #
+    # A module that exists on another branch but NOT on the source is removed
+    # there. That is what a rename looks like from here: the new name is a
+    # module to add, the old name is a module that is gone.
+    src_modules = modules_on(repo, source)
+    changed_modules = {}
 
     for branch in branches:
         # The source branch is not skipped: it may lack a file that only
@@ -151,7 +217,27 @@ def apply(repo, branches, source, push):
             if have != want:
                 todo.append(path)
                 wanted[path] = want
-        if not todo:
+
+        # Modules to add (on the source, not here) and to remove (here, not
+        # on the source). A module that is on the source and here is synced
+        # file by file above.
+        here_modules = modules_on(repo, branch)
+        add_modules = sorted(src_modules - here_modules)
+        drop_modules = sorted(here_modules - src_modules)
+
+        # A p-file that belongs to a module the source branch does NOT have is
+        # not spread: the module is gone (it was renamed, or removed), and
+        # copying its files back would recreate it. That is what happened to
+        # partner_statement_vrtl -- the old name of account_partner_statement.
+        # The file loop above takes the union of every branch, so it would
+        # otherwise put the old module back on the source branch.
+        #
+        # The test is against the SOURCE, not against drop_modules: on the
+        # source branch itself drop_modules is empty by definition (here ==
+        # source), so it would filter nothing exactly where it matters most.
+        todo = [p for p in todo if p.split("/")[0] in src_modules]
+
+        if not todo and not add_modules and not drop_modules:
             continue
 
         # Work in a temporary worktree so the checked-out branch is untouched.
@@ -166,6 +252,22 @@ def apply(repo, branches, source, push):
             os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
             with open(dest, "w", encoding="utf-8", newline="") as fh:
                 fh.write(content)
+
+        # A whole module from the source branch: every file it has there.
+        for module in add_modules:
+            for path in module_files(repo, source, module):
+                content = blob(repo, source, path)
+                if content is None:
+                    continue
+                dest = os.path.join(work, path)
+                os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
+                with open(dest, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(content)
+
+        # A module that is not on the source branch does not belong here.
+        # This is what a rename looks like: the old name is gone.
+        for module in drop_modules:
+            shutil.rmtree(os.path.join(work, module), ignore_errors=True)
 
         # Expand for THIS edition and put the generated code in the tree.
         # The expansion writes to a directory outside the tree, so nothing
@@ -199,6 +301,12 @@ def apply(repo, branches, source, push):
                "The same p-files must exist on every edition branch; edition\n"
                "differences are expressed with '# #if VERSION' inside the file.\n"
                "The generated files are expanded for %s." % (source, branch))
+        if add_modules:
+            msg += ("\n\nModules copied whole from %s: %s"
+                    % (source, ", ".join(add_modules)))
+        if drop_modules:
+            msg += ("\n\nModules removed -- they are not on %s: %s"
+                    % (source, ", ".join(drop_modules)))
         proc = git(work, "-c", "user.email=ci@vertel.se",
                    "-c", "user.name=pfiles-sync", "commit", "-q", "-m", msg,
                    check=False)
@@ -214,7 +322,24 @@ def apply(repo, branches, source, push):
             full = git(work, "rev-parse", "HEAD").stdout.strip()
             mv = git(repo, "branch", "-f", branch, full, check=False)
             if mv.returncode != 0:
-                changed[branch] += " BRANCH NOT MOVED"
+                # 'git branch -f' refuses to move a branch that is checked out
+                # in a worktree -- and the branch you ran the sync FROM is
+                # always checked out. That is the usual case, so the silent
+                # failure made the sync report success and change nothing: the
+                # commit was made on a detached HEAD in a temporary worktree
+                # and then thrown away with it.
+                #
+                # If the branch is checked out HERE, move HEAD instead (the
+                # index and working tree are updated to match, which is what
+                # the user wants after a sync anyway).
+                if git(repo, "rev-parse", "--abbrev-ref", "HEAD",
+                       check=False).stdout.strip() == branch:
+                    git(repo, "reset", "--hard", full, check=False)
+                    mv = git(repo, "rev-parse", branch, check=False)
+                    if mv.returncode == 0 and mv.stdout.strip() == full:
+                        mv = subprocess.CompletedProcess([], 0)
+                if mv.returncode != 0:
+                    changed[branch] += " BRANCH NOT MOVED"
             if push:
                 # Push the branch we just moved, not HEAD: HEAD lives in a
                 # temporary worktree that was checked out from origin/<branch>
@@ -251,7 +376,8 @@ def main():
 
     if args.check:
         result = check(args.repo, branches)
-        drift = bool(result["missing"] or result["diverged"])
+        drift = bool(result["missing"] or result["diverged"]
+                     or result["missing_modules"])
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
@@ -265,6 +391,10 @@ def main():
                 print("\nSame file, different content (%d):" % len(result["diverged"]))
                 for d in result["diverged"]:
                     print("  - %s  [%s]" % (d["path"], ", ".join(d["branches"])))
+            for b, mods in result["missing_modules"].items():
+                print("\nModule missing on %s (%d):" % (b, len(mods)))
+                for m in mods:
+                    print("  - %s" % m)
             if not drift:
                 print("\nNo drift: same p-files, same content.")
         return 1 if drift else 0

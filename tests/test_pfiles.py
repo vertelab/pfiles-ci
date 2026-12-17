@@ -488,6 +488,102 @@ class TestSyncCheck(unittest.TestCase):
         self.assertIn("mod/a.p.py", paths)
 
 
+class TestSyncModules(unittest.TestCase):
+    """A module is synced WHOLE -- not just its p-files.
+
+    Copying only the p-files and their expansion left a half module behind on
+    the branch that got it: the generated files arrived, the README, the
+    __init__.py and every hand-written file did not, and the module could not
+    be imported. odoo-account's account_partner_statement arrived on 19.0 as
+    18 files of 22, without report/__init__.py -- which its __init__.py
+    imports.
+
+    A module that is not on the source branch is removed: that is what a
+    rename looks like from here -- the old name is gone, the new name is a
+    module to add.
+    """
+
+    def setUp(self):
+        self.repo = Repo(branches=("18.0", "20.0"))
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def _module(self, name, files):
+        for rel, content in files.items():
+            self.repo.write("%s/%s" % (name, rel), content)
+
+    def _origin(self):
+        """Point origin/<branch> at the local branch.
+
+        apply() works in a worktree checked out from origin/<branch> -- CI
+        always has those refs. A throwaway repo has only local branches.
+        """
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+
+    def test_module_missing_on_a_branch_is_reported(self):
+        self._module("mod", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        self.repo.commit("add mod")
+        result = sync_mod.check(self.repo.path, ["18.0", "20.0"])
+        self.assertIn("20.0", result["missing_modules"])
+        self.assertIn("mod", result["missing_modules"]["20.0"])
+
+    def test_a_module_is_not_a_stray_directory(self):
+        # Only a directory with a manifest is a module.
+        self.repo.write("notamodule/a.p.py", "X = 1\n")
+        self.repo.commit("stray")
+        result = sync_mod.check(self.repo.path, ["18.0", "20.0"])
+        self.assertNotIn("20.0", result.get("missing_modules", {}))
+
+    def test_apply_copies_the_whole_module(self):
+        self._module("mod", {
+            "__manifest__.py": "{}\n",
+            "__init__.py": "from . import a\n",
+            "a.p.py": "X = 1\n",
+            "README.rst": "mod\n",
+            "views/x.xml": "<odoo/>\n",
+        })
+        self.repo.commit("add mod")
+        self._origin()
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "20.0").stdout
+        for rel in ("__manifest__.py", "__init__.py", "a.p.py", "README.rst",
+                    "views/x.xml"):
+            self.assertIn("mod/" + rel, files,
+                          "the whole module must be copied, not just its p-files")
+
+    def test_apply_removes_a_module_that_is_not_on_the_source(self):
+        # A renamed module: the source has the new name, the other branch the
+        # old one. The old name is a module that is not on the source -> gone.
+        self._module("new_name", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        self.repo.commit("add new_name")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._module("old_name", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        self.repo.commit("add old_name")
+        git(self.repo.path, "checkout", "-q", "18.0")
+        self._origin()
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "20.0").stdout
+        self.assertNotIn("old_name/", files)
+        self.assertIn("new_name/__manifest__.py", files)
+
+    def test_apply_does_not_recreate_a_removed_module_on_the_source(self):
+        # A p-file that belongs to a module the source does not have must not
+        # be spread back: that is the old name coming back.
+        self._module("new_name", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        self.repo.commit("add new_name")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._module("old_name", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        self.repo.commit("add old_name")
+        git(self.repo.path, "checkout", "-q", "18.0")
+        self._origin()
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "18.0").stdout
+        self.assertNotIn("old_name/", files)
+
+
 class TestExpand(unittest.TestCase):
     """Expansion output naming and the module copy."""
 
