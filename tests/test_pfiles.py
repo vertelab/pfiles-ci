@@ -584,6 +584,112 @@ class TestSyncModules(unittest.TestCase):
         self.assertNotIn("old_name/", files)
 
 
+class TestModuleGaps(unittest.TestCase):
+    """A module on every branch must be LOADABLE on every branch.
+
+    The p-file sync carries p-files and their expansion and nothing else. A
+    module that exists on all branches therefore kept its p-files in step
+    while silently losing its hand-written files: odoo-account 19.0 had 16
+    modules whose manifest said installable and whose views were simply gone
+    (the manifest listed them, FileNotFoundError at install).
+
+    The check must be PRECISE. Every file some branch has and another lacks is
+    NOT a defect: a README, a translated .po, an icon, a view only 20.0 uses
+    are all legitimate edition differences.
+    """
+
+    def setUp(self):
+        self.repo = Repo(branches=("18.0", "20.0"))
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def _module(self, name, files):
+        for rel, content in files.items():
+            self.repo.write("%s/%s" % (name, rel), content)
+
+    def gaps(self, branch="18.0"):
+        return sync_mod.module_gaps(self.repo.path, branch, {"mod"})
+
+    def test_a_manifest_entry_without_a_file_is_a_gap(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+        })
+        self.repo.commit("mod")
+        self.assertIn("mod/views/x.xml", self.gaps()["mod"])
+
+    def test_a_manifest_entry_with_its_file_is_not(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+            "views/x.xml": "<odoo/>\n",
+        })
+        self.repo.commit("mod")
+        self.assertEqual(self.gaps().get("mod"), None)
+
+    def test_a_relative_import_without_its_module_is_a_gap(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "from . import models\n",
+            "models/__init__.py": "from . import gone\n",
+        })
+        self.repo.commit("mod")
+        self.assertIn("mod/models/gone.py", self.gaps()["mod"])
+
+    def test_a_relative_import_with_its_package_is_not(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "from . import models\n",
+            "models/__init__.py": "",
+        })
+        self.repo.commit("mod")
+        self.assertEqual(self.gaps().get("mod"), None)
+
+    def test_an_edition_difference_is_not_a_gap(self):
+        # A README, a .po and an icon only one edition has are legitimate.
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "README.md": "mod\n",
+            "i18n/sv.po": "msgid \"\"\n",
+            "static/description/icon.png": "x\n",
+        })
+        self.repo.commit("mod")
+        self.assertEqual(self.gaps().get("mod"), None)
+
+    def test_a_p_file_manifest_is_read_as_a_data_list(self):
+        # The conditionals live in comments, so the p-manifest parses too.
+        self._module("mod", {
+            "__manifest__.p.py": (
+                "{'name': 'M',\n"
+                " 'data': [\n"
+                "    # #if VERSION >= \"20.0\"\n"
+                "    'security/ir.access.csv',\n"
+                "    # #else\n"
+                "    'security/ir.model.access.csv',\n"
+                "    # #endif\n"
+                " ]}\n"),
+            "security/ir.model.access.csv": "id,name\n",
+        })
+        self.repo.commit("mod")
+        self.assertIn("mod/security/ir.access.csv", self.gaps()["mod"])
+
+    def test_apply_copies_the_missing_file_from_the_source(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+            "views/x.xml": "<odoo/>\n",
+        })
+        self.repo.commit("add mod")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._module("mod", {"__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n"})
+        self.repo.commit("mod without its view")
+        git(self.repo.path, "checkout", "-q", "18.0")
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "20.0").stdout
+        self.assertIn("mod/views/x.xml", files)
+
+
 class TestDerivedDeps(unittest.TestCase):
     """deps: is computed from the modules' own 'depends', not hand-written.
 
