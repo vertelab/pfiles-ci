@@ -689,6 +689,338 @@ class TestModuleGaps(unittest.TestCase):
         files = git(self.repo.path, "ls-tree", "-r", "--name-only", "20.0").stdout
         self.assertIn("mod/views/x.xml", files)
 
+    def test_apply_carries_the_allow_entry_with_the_file(self):
+        # pfiles-check does not ask whether a file is a defect. It asks whether
+        # it is a p-file, the output of a p-file, or named in .pfiles-allow.
+        # A file copied in without its allow entry is UNEXPLAINED and the gate
+        # still fails -- the module works, the build does not. odoo-account
+        # 19.0 showed 55 such files after the first version of this repair.
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+            "views/x.xml": "<odoo/>\n",
+        })
+        self.repo.write(".pfiles-allow", "mod/views/x.xml\n")
+        self.repo.commit("add mod with its allow entry")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+        })
+        self.repo.write(".pfiles-allow", "")
+        self.repo.commit("mod without its view or its allow entry")
+        git(self.repo.path, "checkout", "-q", "18.0")
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        allow = git(self.repo.path, "show", "20.0:.pfiles-allow").stdout
+        self.assertIn("mod/views/x.xml", allow)
+
+    def test_apply_does_not_allow_list_what_the_source_never_allowed(self):
+        # Inheriting an allow entry the source does not have would launder a
+        # file past the gate: the source's UNEXPLAINED would become silent
+        # here. Only a permission that exists at the source is carried over.
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+            "views/x.xml": "<odoo/>\n",
+        })
+        self.repo.commit("add mod, view not allow-listed")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M', 'data': ['views/x.xml']}\n",
+        })
+        self.repo.commit("mod without its view")
+        git(self.repo.path, "checkout", "-q", "18.0")
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        proc = git(self.repo.path, "show", "20.0:.pfiles-allow", check=False)
+        self.assertNotIn("mod/views/x.xml", proc.stdout)
+
+
+class TestCsvIsData(unittest.TestCase):
+    """A CSV is DATA, not code -- it needs no p-file.
+
+    The rule from the field: a CSV can be synced straight across the branches
+    and nothing changes, because it IS the same file everywhere. Measured on
+    odoo-account: 75 CSVs, 72 byte-identical on all three branches. Asking
+    for a .p.csv there is asking for a copy that says the same thing three
+    times.
+
+    Two things must still be guarded:
+
+      * a CSV that exists on ONE branch is spread from that branch (the
+        side-by-side layout: both files sit next to each other and the
+        manifest picks one with '# #if VERSION')
+      * a CSV that DIFFERS is never overwritten -- two different files with
+        the same name mean the CODE differs (one branch has models the other
+        does not), and copying yesterday's access rules onto changed models
+        crashes the install or grants the wrong rights
+    """
+
+    def setUp(self):
+        self.repo = Repo(branches=("18.0", "20.0"))
+        self.mod = {
+            "__manifest__.py": "{'name': 'M', 'data': ['security/ir.access.csv']}\n",
+            "__init__.py": "",
+        }
+        self.sec = "id,name,model_id:id,group_id:id,perm_read,perm_write\n"
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def _write(self, files):
+        for rel, content in files.items():
+            self.repo.write(rel, content)
+
+    def _publish(self):
+        self.repo.commit("snapshot")
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+
+    def test_a_plain_csv_is_not_a_pfile(self):
+        self.assertFalse(sync_mod.csv_on(self.repo.path, "18.0"))
+        self._write({"mod/security/ir.access.csv": self.sec})
+        self._publish()
+        self.assertIn("mod/security/ir.access.csv",
+                      sync_mod.csv_on(self.repo.path, "18.0"))
+
+    def test_a_p_csv_is_left_to_the_pfile_handling(self):
+        # A .p.csv IS a p-file (preprocess reads it, '# #if VERSION' works).
+        # It must not be picked up as a plain data CSV as well -- then the
+        # sync would copy the source file over the expansion.
+        self._write({"mod/security/ir.access.p.csv": self.sec})
+        self._publish()
+        self.assertNotIn("mod/security/ir.access.p.csv",
+                         sync_mod.csv_on(self.repo.path, "18.0"))
+
+    def test_a_csv_only_one_branch_has_is_spread(self):
+        # The side-by-side layout: 18.0 names ir.model.access.csv, 20.0 names
+        # ir.access.csv. Both files must exist on both branches, the manifest
+        # chooses. Measured: odoo-account 20.0 had ir.access.csv with no
+        # counterpart on 18.0/19.0.
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.model.access.csv": self.sec})
+        self.repo.commit("18.0 med den gamla filen")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.model.access.csv": self.sec,
+                     "mod/security/ir.access.csv": self.sec})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "18.0").stdout
+        self.assertIn("mod/security/ir.access.csv", files)
+
+    def test_a_diverging_csv_is_never_overwritten(self):
+        # account_fiscal_year_vrtl: 18.0 grants account.period.seal, 19/20
+        # grant account.period.exception. Copying 18.0's rows onto 20.0
+        # yields a dangling model_ external id at install (and takes the
+        # rights away from the model that really exists).
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.access.csv":
+                         "id,name,model_id:id,group_id:id,operation,domain\n"
+                         "a,seal,model_account_period_seal,base.group_user,r,\n"})
+        self.repo.commit("18.0: seal")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.access.csv":
+                         "id,name,model_id:id,group_id:id,operation,domain\n"
+                         "a,exception,model_account_period_exception,base.group_user,r,\n"})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        before = git(self.repo.path, "show", "20.0:mod/security/ir.access.csv").stdout
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        after = git(self.repo.path, "show", "20.0:mod/security/ir.access.csv").stdout
+        self.assertEqual(before, after)
+
+    def test_a_diverging_csv_is_reported_as_a_code_difference(self):
+        # The gate must say so out loud -- it is a defect in the CODE, not a
+        # file that was forgotten in the sync.
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.access.csv": self.sec})
+        self.repo.commit("18.0")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.access.csv": self.sec + "extra,row,x,y\n"})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        result = sync_mod.check(self.repo.path, ["18.0", "20.0"])
+        self.assertEqual(
+            [d["path"] for d in result["diverged_csv"]],
+            ["mod/security/ir.access.csv"])
+
+    def test_a_spread_csv_carries_the_allow_entry_of_its_source_branch(self):
+        # The 20.0 file is allow-listed on 20.0. 18.0 never had the file, so
+        # it has no entry to lend -- the permission must come from 20.0, the
+        # branch the file actually came from.
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.model.access.csv": self.sec})
+        self.repo.write(".pfiles-allow", "mod/security/ir.model.access.csv\n")
+        self.repo.commit("18.0 med den gamla filen")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": self.mod["__manifest__.py"],
+                     "mod/__init__.py": "",
+                     "mod/security/ir.model.access.csv": self.sec,
+                     "mod/security/ir.access.csv": self.sec})
+        self.repo.write(".pfiles-allow",
+                        "mod/security/ir.model.access.csv\n"
+                        "mod/security/ir.access.csv\n")
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        allow = git(self.repo.path, "show", "18.0:.pfiles-allow").stdout
+        self.assertIn("mod/security/ir.access.csv", allow)
+
+    def test_the_identical_csv_is_a_no_op(self):
+        # 72 of 75 CSVs in odoo-account are already byte-identical on all
+        # three branches. The sync must leave them alone: no commit, no churn.
+        files = {
+            "mod/__manifest__.py": self.mod["__manifest__.py"],
+            "mod/__init__.py": "",
+            "mod/security/ir.access.csv": self.sec,
+            "mod/security/ir.model.access.csv": self.sec,
+        }
+        self._write(files)
+        self.repo.commit("18.0")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write(files)
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        result = sync_mod.check(self.repo.path, ["18.0", "20.0"])
+        self.assertEqual(result["diverged_csv"], [])
+        self.assertEqual(result["missing_csv"], {})
+        self.assertEqual(sync_mod.apply(self.repo.path,
+                                        ["18.0", "20.0"], "18.0", False), {})
+
+
+class TestMissingPython(unittest.TestCase):
+    """A module without a root __init__.py imports to nothing.
+
+    Odoo loads a module with __import__('odoo.addons.<module>'); a directory
+    without __init__.py is a namespace package and imports to nothing. The
+    models are never defined and every view naming their fields fails at
+    install. 19.0 in odoo-account had 13 such modules -- 12 with zero .py
+    left, each with an __init__.py saying 'from . import models' on 18.0 and
+    20.0. The p-file sync never carried them: __init__.py is in
+    pfiles-check's EXCLUDED_NAMES, so it is neither synced nor reported.
+
+    The signal must stay narrow: an EMPTY __init__.py is fine (a pure view
+    module), and an __init__.py pointing at XML is fine too.
+    """
+
+    def setUp(self):
+        self.repo = Repo(branches=("18.0", "20.0"))
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def _write(self, files):
+        for rel, content in files.items():
+            self.repo.write(rel, content)
+
+    def _publish(self):
+        self.repo.commit("snapshot")
+        for b in ("18.0", "20.0"):
+            sha = git(self.repo.path, "rev-parse", b).stdout.strip()
+            git(self.repo.path, "update-ref", "refs/remotes/origin/%s" % b, sha)
+
+    def _shell(self):
+        """18.0 med hela paketet, 20.0 med bara manifestet."""
+        self._write({
+            "mod/__manifest__.py": "{'name': 'M', 'installable': True}\n",
+            "mod/__init__.py": "from . import models\n",
+            "mod/models/__init__.py": "from . import account_move\n",
+            "mod/models/account_move.py":
+                "from odoo import models, fields\n\n\n"
+                "class M(models.Model):\n    _inherit = 'account.move'\n"
+                "    x = fields.Char()\n",
+        })
+        self.repo.commit("18.0 med hela paketet")
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": "{'name': 'M', 'installable': True}\n"})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+
+    def test_a_module_without_its_init_is_a_shell(self):
+        self._shell()
+        gone = sync_mod.missing_python(self.repo.path, "20.0", {"mod"},
+                                       ["18.0", "20.0"])
+        self.assertEqual(gone, {"mod": "18.0"})
+        self.assertEqual(
+            sync_mod.missing_python(self.repo.path, "18.0", {"mod"},
+                                    ["18.0", "20.0"]), {})
+
+    def test_an_empty_init_is_not_a_shell(self):
+        # account_move_report: 18.0 and 20.0 both have an __init__.py, and its
+        # report is a QWeb template in an .xml. There is no Python to lose.
+        self._write({
+            "mod/__manifest__.py": "{'name': 'M', 'data': ['report/x.xml']}\n",
+            "mod/__init__.py": "\n",
+            "mod/report/x.xml": "<odoo/>\n",
+        })
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": "{'name': 'M', 'data': ['report/x.xml']}\n",
+                     "mod/report/x.xml": "<odoo/>\n"})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        self.assertEqual(
+            sync_mod.missing_python(self.repo.path, "20.0", {"mod"},
+                                    ["18.0", "20.0"]), {})
+
+    def test_an_init_pointing_at_xml_only_is_not_a_shell(self):
+        # account_move_report's 20.0 __init__.py says 'from . import report'
+        # and there is no report/*.py anywhere -- the report is a QWeb
+        # template. Copying that __init__.py onto 19.0 would add an import
+        # of a Python package that does not exist.
+        self._write({
+            "mod/__manifest__.py": "{'name': 'M'}\n",
+            "mod/__init__.py": "from . import report\n",
+            "mod/report/x.xml": "<odoo/>\n",
+        })
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "20.0")
+        self._write({"mod/__manifest__.py": "{'name': 'M'}\n"})
+        self._publish()
+        git(self.repo.path, "checkout", "-q", "18.0")
+        self.assertEqual(
+            sync_mod.missing_python(self.repo.path, "20.0", {"mod"},
+                                    ["18.0", "20.0"]), {})
+
+    def test_the_check_reports_it_as_its_own_kind(self):
+        self._shell()
+        result = sync_mod.check(self.repo.path, ["18.0", "20.0"])
+        self.assertEqual(result["missing_python"], {"20.0": {"mod": "18.0"}})
+
+    def test_apply_restores_the_whole_python_package(self):
+        self._shell()
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        files = git(self.repo.path, "ls-tree", "-r", "--name-only", "20.0").stdout
+        for path in ("mod/__init__.py", "mod/models/__init__.py",
+                     "mod/models/account_move.py"):
+            self.assertIn(path, files)
+
+    def test_apply_does_not_copy_a_pfile_as_code(self):
+        # A .p.py is a p-file; the p-file loop owns it. Copying it here as
+        # well would put the unexpanded source on the branch as if it were
+        # the generated file.
+        self._shell()
+        self.repo.write("mod/models/account_move.p.py", "# a p-file\n")
+        self.repo.commit("a p-file next to the code")
+        sha = git(self.repo.path, "rev-parse", "18.0").stdout.strip()
+        git(self.repo.path, "update-ref", "refs/remotes/origin/18.0", sha)
+        self.assertNotIn("mod/models/account_move.p.py",
+                         sync_mod.python_files(self.repo.path, "18.0", "mod"))
+
 
 class TestDerivedDeps(unittest.TestCase):
     """deps: is computed from the modules' own 'depends', not hand-written.

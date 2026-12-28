@@ -89,6 +89,27 @@ def pfiles_on(repo, branch):
             if line.strip().endswith(tuple(".p" + e for e in EXTENSIONS))}
 
 
+def csv_on(repo, branch):
+    """Data CSV files present on the branch, as relative paths.
+
+    A CSV is DATA, not code. It CAN be a p-file -- preprocess reads .p.csv
+    and '# #if VERSION' works there (verified) -- but almost never needs to
+    be: 72 of 75 CSVs in odoo-account are byte-identical on all three
+    branches. Syncing them straight across is a no-op for those, and a
+    plain copy beats a p-file that says the same thing on every branch.
+
+    The two that do differ are real edition differences tied to real code
+    differences (a model that only exists on one branch), and those are
+    caught by module_gaps rather than silently overwritten.
+
+    A .p.csv IS a p-file and is left to pfiles_on.
+    """
+    out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch)).stdout
+    return {line.strip() for line in out.splitlines()
+            if line.strip().endswith(".csv")
+            and not line.strip().endswith(".p.csv")}
+
+
 def modules_on(repo, branch):
     """Module directories on the branch: those holding a manifest.
 
@@ -201,6 +222,108 @@ def manifest_data_files(text):
     return entries
 
 
+def missing_python(repo, branch, modules, others):
+    """Modules on this branch that lost their Python entry point.
+
+    Returns {module: donor_branch}.
+
+    A module needs a root __init__.py for Odoo to load ANY of its code:
+    load_openerp_module does __import__('odoo.addons.<module>'), and a
+    directory without __init__.py is a namespace package that imports to
+    nothing. The models are never defined, and every view that names one of
+    their fields fails at install with 'Field ... does not exist'. 19.0 in
+    odoo-account had 14 such modules -- 12 of them with ZERO .py files left
+    (account_notice_period, project_tags_company, res_config_quests, ...),
+    each with an __init__.py that says 'from . import models' on both 18.0
+    and 20.0.
+
+    Signal: THIS branch has no root __init__.py, and another branch has a
+    NON-EMPTY one AND real implementation code (a .py that is neither the
+    manifest nor an __init__.py, with content). An empty __init__.py is not a
+    defect -- a pure view module legitimately has one. Nor is an __init__.py
+    that only points at XML: account_move_report's 20.0 __init__.py says
+    'from . import report' and there is no report/*.py anywhere, its report
+    being a QWeb template in an .xml.
+
+    The p-file sync never carried these files: __init__.py is in
+    pfiles-check's EXCLUDED_NAMES, so it is neither synced nor reported.
+
+    **others** is the branches to borrow from, in order of preference.
+    """
+    present = {l.strip() for l in git(
+        repo, "ls-tree", "-r", "--name-only", ref(repo, branch)).stdout.splitlines()
+        if l.strip()}
+    out = {}
+    for module in sorted(modules):
+        if "%s/__init__.py" % module in present:
+            continue
+        for other in others:
+            if other == branch:
+                continue
+            text = blob(repo, other, "%s/__init__.py" % module)
+            if not text or not text.strip():
+                continue
+            if _implementation_files(repo, other, module):
+                out[module] = other
+                break
+    return out
+
+
+def _implementation_files(repo, branch, module):
+    """The module's .py files that are real code: not a manifest, not an
+    __init__.py, not a p-file, and not empty."""
+    out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch),
+              module).stdout
+    keep = []
+    for line in out.splitlines():
+        path = line.strip()
+        if not path or not path.endswith(".py") or path.endswith(".p.py"):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name in ("__manifest__.py", "__init__.py"):
+            continue
+        if (blob(repo, branch, path) or "").strip():
+            keep.append(path)
+    return sorted(keep)
+
+
+def python_files(repo, branch, module):
+    """Every .py file to copy for a module shell: the code and the __init__.py.
+
+    Not a .p.py -- those are p-files and belong to the p-file loop.
+    """
+    out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch),
+              module).stdout
+    keep = []
+    for line in out.splitlines():
+        path = line.strip()
+        if not path or not path.endswith(".py") or path.endswith(".p.py"):
+            continue
+        if path.rsplit("/", 1)[-1] == "__manifest__.py":
+            continue
+        keep.append(path)
+    return sorted(keep)
+
+
+ALLOW_FILE = ".pfiles-allow"
+
+
+def allow_entries(repo, branch):
+    """The paths in .pfiles-allow on the branch, as a set.
+
+    One path per line; '#' starts a comment (pfiles-check.py skips it). Read
+    through the same rule so the two scripts cannot disagree about what a
+    line means.
+    """
+    text = blob(repo, branch, ALLOW_FILE) or ""
+    out = set()
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.add(os.path.normpath(line).replace(os.sep, "/"))
+    return out
+
+
 RELATIVE_IMPORT = re.compile(r"^\s*from\s+\.\s+import\s+(\w+)\s*$")
 
 
@@ -228,6 +351,16 @@ def check(repo, branches):
                             there: its manifest lists a data file that is not
                             in the module, or an __init__.py imports a module
                             that does not exist
+      missing_python        a module on the branch that lost its Python entry
+                            point: no root __init__.py, while another branch
+                            has a non-empty one. The module imports to
+                            nothing, its models are never defined, and every
+                            view naming their fields fails at install
+      missing_csv           a data CSV that exists on some branch but not on
+                            another -- CSV needs no p-file, it is copied whole
+      diverged_csv          the same CSV with different content on two branches
+                            -- NOT a sync job: the code differs, and copying a
+                            side over the other breaks it
 
     The module list is the outer question: a module that is absent on a
     branch is not a handful of missing files, it is a module that was never
@@ -263,6 +396,44 @@ def check(repo, branches):
                                 for module in sorted(gaps)
                                 for path in gaps[module]]
 
+    # A module on every branch whose Python entry point is gone: no root
+    # __init__.py while another branch's is non-empty. Different defect from
+    # the file gaps above -- there the module's own manifest or __init__
+    # points at a missing file; here the module cannot be imported at all.
+    missing_python_branch = {}
+    for b in branches:
+        gone = missing_python(repo, b, common_modules, branches)
+        if gone:
+            missing_python_branch[b] = dict(sorted(gone.items()))
+
+    # CSV is DATA, not code. It needs no p-file: the file is copied straight
+    # across and says the same thing on every edition. A CSV that is missing
+    # on a branch is therefore drift of its own kind -- the manifest of that
+    # branch may be loading it.
+    csv_by_branch = {b: csv_on(repo, b) for b in branches}
+    csv_union = set()
+    for files in csv_by_branch.values():
+        csv_union |= files
+    missing_csv = {}
+    diverged_csv = []
+    for b in branches:
+        absent = sorted(csv_union - csv_by_branch[b])
+        if absent:
+            missing_csv[b] = absent
+    for path in sorted(csv_union):
+        contents = {b: blob(repo, b, path) for b in branches
+                    if path in csv_by_branch[b]}
+        if len(set(contents.values())) > 1:
+            # CSV cannot hold '# #if VERSION' in a way that makes the rows
+            # differ (preprocess can, but the file then IS a p-file). Two
+            # different CSVs with the same name on two editions means the
+            # CODE differs: one branch has models the other does not. The
+            # sync will not pick a side -- copying yesterday's access rules
+            # onto a branch whose models changed either crashes the install
+            # (dangling model_ external id) or silently grants the wrong
+            # rights. Repair the code. Then the file is identical by itself.
+            diverged_csv.append({"path": path, "branches": sorted(contents)})
+
     diverged = []
     for path in sorted(union):
         contents = {}
@@ -285,6 +456,9 @@ def check(repo, branches):
     return {"missing": missing, "diverged": diverged,
             "missing_modules": missing_modules,
             "missing_module_files": missing_plain,
+            "missing_python": missing_python_branch,
+            "missing_csv": missing_csv,
+            "diverged_csv": diverged_csv,
             "editions": branches,
             "counts": {b: len(per_branch[b]) for b in branches}}
 
@@ -381,7 +555,63 @@ def apply(repo, branches, source, push):
                 if blob_bytes(repo, source, path) is not None:
                     plain_todo.append(path)
 
-        if not todo and not plain_todo and not add_modules and not drop_modules:
+        # A module on this branch that lost its Python entry point. The root
+        # __init__.py is in pfiles-check's EXCLUDED_NAMES, so the p-file sync
+        # neither carried it nor reported it -- and a module without it
+        # imports to nothing: 19.0 had 14 such shells, 12 with zero .py left.
+        shells = missing_python(repo, branch, common_modules, branches)
+        python_todo = []
+        for module, _donor in sorted(shells.items()):
+            for path in python_files(repo, source, module):
+                python_todo.append(path)
+
+        # CSV is DATA. It needs no p-file and no manifest condition to be the
+        # same on every edition -- it just IS the same file on every edition.
+        # A CSV that is missing here is copied across as bytes, like any other
+        # data file.
+        #
+        # But a CSV that DIFFERS is never overwritten. Two different files
+        # with the same name mean the CODE differs: one branch has models the
+        # other does not, and its access rules name those models. Copying
+        # yesterday's rules onto changed models crashes the install
+        # (dangling model_<name> external id) or silently grants the wrong
+        # rights. That is a code repair, not a sync. The two such files in
+        # odoo-account (account_fiscal_year_vrtl, account_deferred_revenue_
+        # expenses_lms) are exactly this case.
+        csv_by_branch = {b: csv_on(repo, b) for b in branches}
+        csv_union = set()
+        for files in csv_by_branch.values():
+            csv_union |= files
+        csv_here = csv_by_branch[branch]
+        csv_todo = []
+        csv_from = {}
+        for path in sorted(csv_union - csv_here):
+            if path.split("/")[0] not in src_modules:
+                continue                    # module is gone: do not resurrect
+            # The source decides the content; a CSV that exists on ONE branch
+            # only is spread from the branch that has it, like a unique
+            # p-file. odoo-account 20.0 had ir.access.csv with no counterpart
+            # on 18.0/19.0 -- the side-by-side layout needs both files on
+            # every branch, the manifest picks one with '# #if VERSION'.
+            origin = source if path in csv_by_branch[source] else next(
+                b for b in branches if path in csv_by_branch[b])
+            # Two different CSVs with the same name on two editions mean the
+            # CODE differs -- one branch has models the other does not, and its
+            # access rules name those models. Never pick a side: copying
+            # yesterday's rules onto changed models crashes the install
+            # (dangling model_<name> external id) or silently grants the wrong
+            # rights. Repair the code instead; then the file is identical by
+            # itself. odoo-account's account_fiscal_year_vrtl and
+            # account_deferred_revenue_expenses_lms are exactly this case.
+            if any(path in csv_by_branch[other]
+                   and blob(repo, other, path) != blob(repo, origin, path)
+                   for other in branches):
+                continue
+            csv_todo.append(path)
+            csv_from[path] = origin
+
+        if not todo and not plain_todo and not python_todo and not csv_todo \
+                and not add_modules and not drop_modules:
             continue
 
         # Work in a temporary worktree so the checked-out branch is untouched.
@@ -399,6 +629,25 @@ def apply(repo, branches, source, push):
 
         # The hand-written files of a module that is on every branch. Bytes,
         # not text: a module ships PNGs and icons.
+        #
+        # Each written file must also stay ALLOW-LISTED on this branch.
+        # pfiles-check does not ask whether a file is a defect -- it asks
+        # whether the file is a p-file, the output of a p-file, or named in
+        # .pfiles-allow. A file copied in without its allow entry is therefore
+        # UNEXPLAINED and the gate fails: syncing the file but not its
+        # permission repairs the module and breaks the build. odoo-account
+        # 19.0 showed 55 such files after the first version of this repair.
+        #
+        # Only entries the DELIVERING branch already allows are carried over.
+        # A file that was never allow-listed there has no permission to
+        # inherit, and inventing one would launder an UNEXPLAINED.
+        allow_here = allow_entries(repo, branch)
+        written = []
+        # Which branch each written file came from. A file spread from another
+        # branch inherits THAT branch's permission, not the source's: the
+        # source never had the file and has nothing to lend.
+        written_from = {}
+
         for path in plain_todo:
             content = blob_bytes(repo, source, path)
             if content is None:
@@ -407,6 +656,33 @@ def apply(repo, branches, source, push):
             os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
             with open(dest, "wb") as fh:
                 fh.write(content)
+            written.append(path)
+            written_from[path] = source
+
+        for path in csv_todo:
+            content = blob_bytes(repo, csv_from[path], path)
+            if content is None:
+                continue
+            dest = os.path.join(work, path)
+            os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(content)
+            written.append(path)
+            written_from[path] = csv_from[path]
+
+        for path in python_todo:
+            # The module's Python package, taken from the branch that is the
+            # source. Never a .p.py: those are p-files and come from the
+            # p-file loop.
+            content = blob_bytes(repo, source, path)
+            if content is None:
+                continue
+            dest = os.path.join(work, path)
+            os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(content)
+            written.append(path)
+            written_from[path] = source
 
         # A whole module from the source branch: every file it has there.
         for module in add_modules:
@@ -418,6 +694,26 @@ def apply(repo, branches, source, push):
                 os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
                 with open(dest, "w", encoding="utf-8", newline="") as fh:
                     fh.write(content)
+                written.append(path)
+                written_from[path] = source
+
+        allow_src_of = {b: allow_entries(repo, b) for b in branches}
+        need_allow = sorted(
+            p for p in set(written)
+            if p not in allow_here
+            and p in allow_src_of.get(written_from.get(p, source), ()))
+        if need_allow:
+            allow_path = os.path.join(work, ALLOW_FILE)
+            existing = ""
+            if os.path.exists(allow_path):
+                with open(allow_path, encoding="utf-8") as fh:
+                    existing = fh.read()
+            if existing and not existing.endswith("\n"):
+                existing += "\n"
+            with open(allow_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(existing)
+                for path in need_allow:
+                    fh.write(path + "\n")
 
         # A module that is not on the source branch does not belong here.
         # This is what a rename looks like: the old name is gone.
@@ -448,8 +744,11 @@ def apply(repo, branches, source, push):
                         b.write(a.read())
                     copied += 1
             subprocess.run(["rm", "-rf", outroot], capture_output=True)
-        print("pfiles-sync: %s -- %d p-files, %d module files, %d generated"
-              % (branch, len(todo), len(plain_todo), copied), file=sys.stderr)
+        print("pfiles-sync: %s -- %d p-files, %d module files, %d python, %d csv, "
+              "%d generated"
+              % (branch, len(todo), len(plain_todo), len(python_todo),
+                 len(csv_todo), copied),
+              file=sys.stderr)
 
         git(work, "add", "-A")
         msg = ("pfiles: sync from %s\n\n"
@@ -462,6 +761,13 @@ def apply(repo, branches, source, push):
         if drop_modules:
             msg += ("\n\nModules removed -- they are not on %s: %s"
                     % (source, ", ".join(drop_modules)))
+        if csv_todo:
+            msg += ("\n\nData files copied straight across (a CSV needs no "
+                    "p-file): %s" % ", ".join(csv_todo))
+        if python_todo:
+            msg += ("\n\nPython entry point restored -- the module imported to "
+                    "nothing: %s" % ", ".join(sorted(
+                        {p.split("/")[0] for p in python_todo})))
         proc = git(work, "-c", "user.email=ci@vertel.se",
                    "-c", "user.name=pfiles-sync", "commit", "-q", "-m", msg,
                    check=False)
@@ -469,7 +775,9 @@ def apply(repo, branches, source, push):
             changed[branch] = "nothing to commit"
         else:
             sha = git(work, "rev-parse", "--short", "HEAD").stdout.strip()
-            changed[branch] = "%s (%d files)" % (sha, len(todo) + len(plain_todo))
+            changed[branch] = "%s (%d files)" % (
+                sha, len(todo) + len(plain_todo) + len(csv_todo)
+                + len(python_todo))
             # The commit lives on a detached HEAD inside a temporary worktree
             # that is removed below. Without moving the branch, the commit is
             # unreachable and is garbage-collected -- the sync reports success
@@ -533,7 +841,9 @@ def main():
         result = check(args.repo, branches)
         drift = bool(result["missing"] or result["diverged"]
                      or result["missing_modules"]
-                     or result["missing_module_files"])
+                     or result["missing_module_files"]
+                     or result["missing_python"]
+                     or result["missing_csv"] or result["diverged_csv"])
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
@@ -555,6 +865,21 @@ def main():
                 print("\nModule file missing on %s (%d):" % (b, len(files)))
                 for f in files:
                     print("  - %s" % f)
+            for b, mods in result["missing_python"].items():
+                print("\nModule has no Python entry point on %s (%d) -- it "
+                      "imports to nothing:" % (b, len(mods)))
+                for module, donor in sorted(mods.items()):
+                    print("  - %s  (borrow the package from %s)"
+                          % (module, donor))
+            for b, files in result["missing_csv"].items():
+                print("\nCSV missing on %s (%d):" % (b, len(files)))
+                for f in files:
+                    print("  - %s" % f)
+            if result["diverged_csv"]:
+                print("\nSame CSV, different content (%d) -- a CODE difference, "
+                      "not synced:" % len(result["diverged_csv"]))
+                for d in result["diverged_csv"]:
+                    print("  - %s  [%s]" % (d["path"], ", ".join(d["branches"])))
             if not drift:
                 print("\nNo drift: same p-files, same content.")
         return 1 if drift else 0
