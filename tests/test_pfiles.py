@@ -841,6 +841,20 @@ class TestCsvIsData(unittest.TestCase):
         self.assertNotIn("mod/security/ir.access.p.csv",
                          sync_mod.csv_on(self.repo.path, "18.0"))
 
+    def test_the_output_of_a_p_csv_is_not_data_either(self):
+        # account_fiscal_year_vrtl: the access file genuinely differs by
+        # edition (seal on 18.0, period.exception on 19/20) because the CODE
+        # differs. That difference belongs in a .p.csv. Its OUTPUT must then
+        # be left to PAIRED/STALE -- counting it as a data CSV would report
+        # the very edition difference the p-file was written to express.
+        self._write({
+            "mod/security/ir.access.p.csv": self.sec,
+            "mod/security/ir.access.csv": self.sec,
+        })
+        self._publish()
+        self.assertNotIn("mod/security/ir.access.csv",
+                         sync_mod.csv_on(self.repo.path, "18.0"))
+
     def test_a_csv_only_one_branch_has_is_spread(self):
         # The side-by-side layout: 18.0 names ir.model.access.csv, 20.0 names
         # ir.access.csv. Both files must exist on both branches, the manifest

@@ -98,16 +98,18 @@ def csv_on(repo, branch):
     branches. Syncing them straight across is a no-op for those, and a
     plain copy beats a p-file that says the same thing on every branch.
 
-    The two that do differ are real edition differences tied to real code
-    differences (a model that only exists on one branch), and those are
-    caught by module_gaps rather than silently overwritten.
-
-    A .p.csv IS a p-file and is left to pfiles_on.
+    A .p.csv IS a p-file and is left to pfiles_on. So is its OUTPUT: a CSV
+    with a .p.csv next to it is generated, and its per-edition content is
+    the p-file's business (PAIRED/STALE). Counting it here would report the
+    edition difference the p-file was written to express.
     """
     out = git(repo, "ls-tree", "-r", "--name-only", ref(repo, branch)).stdout
-    return {line.strip() for line in out.splitlines()
-            if line.strip().endswith(".csv")
-            and not line.strip().endswith(".p.csv")}
+    paths = {line.strip() for line in out.splitlines() if line.strip()}
+    generated = {p[:-len(".p.csv")] + ".csv" for p in paths
+                 if p.endswith(".p.csv")}
+    return {p for p in paths
+            if p.endswith(".csv") and not p.endswith(".p.csv")
+            and p not in generated}
 
 
 def modules_on(repo, branch):
