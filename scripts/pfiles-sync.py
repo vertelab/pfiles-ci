@@ -169,6 +169,19 @@ def module_gaps(repo, branch, modules):
     installed at all. 19.0 in odoo-account had 16 modules whose manifest said
     installable and whose views were simply gone.
 
+    The import check follows the REACHABLE chain only. An __init__.py that
+    nothing imports is never read -- Odoo does __import__('odoo.addons.<m>')
+    and stops there, so 'from . import models' in a models/__init__.py with an
+    EMPTY root __init__.py is dead code, not a crash. odoo-account's
+    account_remove_unique_bank_account_constraint is exactly that: its root
+    __init__.py has been empty since 2023, so its models/__init__.py (which
+    names a res_partner_bank that never existed) is unreachable and the module
+    installs fine. Reporting it would be a false alarm.
+
+    The tests package is a second root: odoo.tests.loader imports
+    'odoo.addons.<m>.tests' by find_spec, independently of the module's own
+    __init__.py.
+
     **modules** is the set to examine. Migrations are named after the version
     they migrate and are per-edition by construction.
     """
@@ -184,9 +197,7 @@ def module_gaps(repo, branch, modules):
             for entry in manifest_data_files(manifest):
                 if "%s/%s" % (module, entry) not in present:
                     need.add("%s/%s" % (module, entry))
-        for init in sorted(p for p in present
-                           if p.startswith(module + "/")
-                           and p.endswith("__init__.py")):
+        for init in reachable_inits(repo, branch, module, present):
             folder = init.rsplit("/", 1)[0]
             for name in relative_imports(blob(repo, branch, init) or ""):
                 if ("%s/%s.py" % (folder, name) not in present
@@ -196,6 +207,39 @@ def module_gaps(repo, branch, modules):
         if need:
             gaps[module] = sorted(need)
     return gaps
+
+
+def reachable_inits(repo, branch, module, present=None):
+    """The __init__.py files Python actually imports, starting at the root.
+
+    A 'from . import X' in a file nothing imports is dead code, not a defect:
+    Odoo loads 'odoo.addons.<module>' and stops where the imports stop. The
+    tests package is a root of its own -- odoo.tests.loader reaches it with
+    find_spec('.tests', mod) regardless of the module's __init__.py.
+
+    An empty root __init__.py ends the chain at once: the module installs and
+    does nothing. That is the account_remove_unique_bank_account_constraint
+    case -- empty since 2023, with a models/__init__.py naming a file that
+    never existed.
+    """
+    if present is None:
+        out = git(repo, "ls-tree", "-r", "--name-only",
+                  ref(repo, branch)).stdout
+        present = {l.strip() for l in out.splitlines() if l.strip()}
+    seen = set()
+    stack = [p for p in ("%s/__init__.py" % module,
+                         "%s/tests/__init__.py" % module) if p in present]
+    while stack:
+        path = stack.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        folder = path.rsplit("/", 1)[0]
+        for name in relative_imports(blob(repo, branch, path) or ""):
+            sub = "%s/%s/__init__.py" % (folder, name)
+            if sub in present:
+                stack.append(sub)
+    return sorted(seen)
 
 
 def manifest_data_files(text):

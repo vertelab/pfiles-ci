@@ -644,6 +644,52 @@ class TestModuleGaps(unittest.TestCase):
         self.repo.commit("mod")
         self.assertEqual(self.gaps().get("mod"), None)
 
+    def test_an_unreachable_import_is_not_a_gap(self):
+        # account_remove_unique_bank_account_constraint: the root __init__.py
+        # is EMPTY, so models/__init__.py is never read. Its 'from . import
+        # res_partner_bank' names a file that has never existed, and the
+        # module still installs fine -- it just does nothing. Odoo does
+        # __import__('odoo.addons.<m>') and stops where the imports stop, so
+        # dead code in an unimported __init__.py is not a crash.
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "",
+            "models/__init__.py": "from . import never_existed\n",
+        })
+        self.repo.commit("empty root init, dead import inside")
+        self.assertEqual(self.gaps().get("mod"), None)
+
+    def test_an_empty_root_init_ends_the_chain(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "",
+            "models/__init__.py": "from . import gone\n",
+        })
+        self.repo.commit("dead package")
+        inits = sync_mod.reachable_inits(self.repo.path, "18.0", "mod")
+        self.assertEqual(inits, ["mod/__init__.py"])
+
+    def test_the_tests_package_is_a_root_of_its_own(self):
+        # odoo.tests.loader imports 'odoo.addons.<m>.tests' with find_spec,
+        # whatever the module's own __init__.py says -- so a broken import
+        # there IS fatal even with an empty root __init__.py.
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "",
+            "tests/__init__.py": "from . import gone\n",
+        })
+        self.repo.commit("tests without its file")
+        self.assertIn("mod/tests/gone.py", self.gaps()["mod"])
+
+    def test_a_reachable_import_chain_is_still_followed(self):
+        self._module("mod", {
+            "__manifest__.py": "{'name': 'M'}\n",
+            "__init__.py": "from . import models\n",
+            "models/__init__.py": "from . import gone\n",
+        })
+        self.repo.commit("reachable chain to a missing file")
+        self.assertIn("mod/models/gone.py", self.gaps()["mod"])
+
     def test_an_edition_difference_is_not_a_gap(self):
         # A README, a .po and an icon only one edition has are legitimate.
         self._module("mod", {
