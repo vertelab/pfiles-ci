@@ -1691,6 +1691,9 @@ class TestRepairJobIsNarrow(unittest.TestCase):
         block = self.code[i:i + 800]
         self.assertIn("needs.pfiles.result == 'failure'", block)
         self.assertIn("needs.sync.result == 'success'", block)
+        # a pull_request HEAD is a merge ref -- pushing there writes to a ref
+        # that is not a branch at all
+        self.assertIn("github.event_name != 'pull_request'", block)
 
     def test_the_repair_job_does_not_run_pfiles_sync(self):
         # pfiles-sync --apply compares BRANCHES. With one edition it answers

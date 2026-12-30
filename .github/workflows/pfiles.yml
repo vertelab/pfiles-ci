@@ -364,7 +364,14 @@ jobs:
     # enda gren aldrig fixa, och den ska inte forsvara att den provade. Att
     # kopiera nagon annans p-fil in hade dessutom varit att gissa ett --from,
     # vilket ar ett manniskobeslut.
-    if: ${{ failure() && needs.editions.result == 'success' && needs.pfiles.result == 'failure' && needs.sync.result == 'success' }}
+    # Aldrig pa en pull_request: dar pekar HEAD mot en merge-ref, och att pusha
+    # den skulle skriva i en ref som inte ar nagon gren. Reparationen hor till
+    # grenen, sa den kors bara pa push.
+    if: >-
+      ${{ failure() && github.event_name != 'pull_request'
+          && needs.editions.result == 'success'
+          && needs.pfiles.result == 'failure'
+          && needs.sync.result == 'success' }}
     runs-on: ubuntu-24.04
     # Workflow-niva ar 'contents: read' for kontrolljobben. En reparation
     # pushar, sa den har jobbet behover skrivratt. Det ar den enda skrivande
