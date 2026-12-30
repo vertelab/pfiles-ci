@@ -731,14 +731,19 @@ def apply(repo, branches, source, push):
             written_from[path] = source
 
         # A whole module from the source branch: every file it has there.
+        #
+        # BYTES, not text. A module ships PNG and SVG icons, and blob() reads
+        # stdout as UTF-8: a banner.png raised
+        #   UnicodeDecodeError: 'utf-8' codec can't decode byte 0x89
+        # and killed the whole sync before it wrote anything.
         for module in add_modules:
             for path in module_files(repo, source, module):
-                content = blob(repo, source, path)
+                content = blob_bytes(repo, source, path)
                 if content is None:
                     continue
                 dest = os.path.join(work, path)
                 os.makedirs(os.path.dirname(dest) or work, exist_ok=True)
-                with open(dest, "w", encoding="utf-8", newline="") as fh:
+                with open(dest, "wb") as fh:
                     fh.write(content)
                 written.append(path)
                 written_from[path] = source

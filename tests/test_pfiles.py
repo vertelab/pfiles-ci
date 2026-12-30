@@ -555,6 +555,26 @@ class TestSyncModules(unittest.TestCase):
             self.assertIn("mod/" + rel, files,
                           "the whole module must be copied, not just its p-files")
 
+    def test_apply_copies_binary_module_files_as_bytes(self):
+        # A module ships PNG and SVG icons. Reading them as text kills the
+        # whole sync: blob() decodes stdout as UTF-8 and a banner.png raised
+        # UnicodeDecodeError: 'utf-8' codec can't decode byte 0x89 -- after
+        # which apply() had written nothing at all.
+        self._module("mod", {"__manifest__.py": "{}\n", "a.p.py": "X = 1\n"})
+        png = os.path.join(self.repo.path, "mod", "static", "description", "banner.png")
+        os.makedirs(os.path.dirname(png), exist_ok=True)
+        with open(png, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + bytes(range(256)))
+        self.repo.commit("add mod with a png")
+        self._origin()
+        sync_mod.apply(self.repo.path, ["18.0", "20.0"], "18.0", False)
+        got = subprocess.run(
+            ["git", "-C", self.repo.path, "show",
+             "20.0:mod/static/description/banner.png"],
+            capture_output=True).stdout
+        self.assertTrue(got.startswith(b"\x89PNG"),
+                        "the PNG must arrive byte-identical, not decoded")
+
     def test_apply_removes_a_module_that_is_not_on_the_source(self):
         # A renamed module: the source has the new name, the other branch the
         # old one. The old name is a module that is not on the source -> gone.
