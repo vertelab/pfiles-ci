@@ -15,6 +15,10 @@ Usage:
     .github/pfiles-expand.py --repo . --version 20.0 --out /tmp/x20 --quiet
     .github/pfiles-expand.py --repo . --version 20.0 --out /tmp/x20 --json
 
+    # Write the expansion over the committed output (the repair half of the
+    # gate -- see --write below)
+    .github/pfiles-expand.py --repo . --version 20.0 --write
+
 Output: one line per deviation on stdout (or JSON with --json).
 Diagnostics on stderr.
 
@@ -32,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # Same extensions as the hook expands. .kpf/.xul are in the hook's list but
 # are not used in Vertel's repos; they are skipped here because preprocess
@@ -71,12 +76,24 @@ def main():
     ap = argparse.ArgumentParser(description="Expand p-files for one edition.")
     ap.add_argument("--repo", default=".", help="repo att expandera ur")
     ap.add_argument("--version", required=True, help="edition, e.g. 20.0")
-    ap.add_argument("--out", required=True, help="katalog att expandera till")
+    ap.add_argument("--out", help="katalog att expandera till (kravs inte med --write)")
     ap.add_argument("--quiet", action="store_true", help="bara avvikelser")
     ap.add_argument("--json", action="store_true", help="JSON-utdata")
+    ap.add_argument("--write", action="store_true",
+                    help="skriv expansionen OVER den committade utdatan i repot "
+                         "(--out behovs inte). Bara utdata skrivs -- aldrig en "
+                         "p-fil, och aldrig en fil utan p-kalla.")
     ap.add_argument("--allow-missing-preprocess", action="store_true",
                     help="skip with exit 0 instead of an environment error")
     args = ap.parse_args()
+    if not args.out and not args.write:
+        die("--out is required unless --write is given", 2)
+
+    # In write mode the expansion still happens in a scratch directory: a
+    # preprocess that fails halfway must not leave half a file in the tree.
+    scratch = None
+    if args.write and not args.out:
+        scratch = args.out = tempfile.mkdtemp(prefix="pfiles-expand-")
 
     preprocess = shutil.which(os.environ.get("PFILES_PREPROCESS", "preprocess"))
     if not preprocess:
@@ -90,7 +107,18 @@ def main():
     if not args.quiet:
         print("pfiles-expand: %d p-files, edition %s" % (len(sources), args.version), file=sys.stderr)
 
-    stale, errors = [], []
+    stale, errors, written = [], [], []
+
+    # --write: regenerate the committed output from the p-file. This is the
+    # repair half of the gate, and it is deliberately narrow. p-files are the
+    # source of truth, so the ONE thing this may not do is touch them -- it
+    # overwrites the generated file with the expansion of its own p-file and
+    # nothing else. A file with no p-source is not this script's business, and a
+    # p-file edited to match its stale output would be automation rewriting the
+    # source from the output, which is the mistake p-files exist to prevent.
+    #
+    # It expands to a temp dir even here: a half-written file from a failing
+    # preprocess must not land in the tree.
 
     # Copy the whole module directories first. The expansion below only
     # writes the files that HAVE a p-file -- modules consisting solely of
@@ -98,7 +126,11 @@ def main():
     # otherwise never reach the output directory, and CI would silently skip
     # them. That is exactly what happened: 4 of 21 modules were tested.
     copied = 0
-    for root, dirs, files in os.walk(repo):
+    # --write regenerates the p-file outputs; it does not build an expansion
+    # tree. The whole-module copy below would copy hand-written files too, and
+    # in write mode it would write into the repo -- so it is skipped entirely.
+    module_copy = [] if args.write else None
+    for root, dirs, files in ([] if args.write else os.walk(repo)):
         dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
         # A module directory is any directory holding a manifest, in either
         # format. Copy it and skip everything beneath it -- a module can
@@ -132,6 +164,19 @@ def main():
             errors.append({"file": src, "stderr": proc.stderr.strip()[:800]})
             continue
         committed = os.path.join(repo, rel_out)
+        if args.write:
+            # Overwrite the committed output with the expansion. Nothing else:
+            # the p-file is the source and stays as it is.
+            if not os.path.exists(committed):
+                # A p-file whose output is not committed yet: that is the
+                # coverage check's finding, and writing it here would hide it.
+                continue
+            if not filecmp.cmp(committed, outpath, shallow=False):
+                tmp = committed + ".pfiles-new"
+                shutil.copyfile(outpath, tmp)
+                os.replace(tmp, committed)
+                written.append(rel_out)
+            continue
         if not os.path.exists(committed):
             # A p-file without committed output is the coverage check's
             # business, not the expansion's. Here we only compare what
@@ -142,10 +187,13 @@ def main():
 
     if args.json:
         print(json.dumps({"version": args.version, "checked": len(sources),
-                          "stale": stale, "errors": errors}, ensure_ascii=False))
+                          "stale": stale, "errors": errors,
+                          "written": written}, ensure_ascii=False))
     else:
         for rel_out in stale:
             print("STALE %s" % rel_out)
+        for rel_out in written:
+            print("WROTE %s" % rel_out)
         for err in errors:
             print("EXPANSION_ERROR %s" % err["file"])
 
@@ -154,6 +202,11 @@ def main():
             for err in errors:
                 print("--- %s ---\n%s" % (err["file"], err["stderr"]), file=sys.stderr)
         return 1
+    if scratch:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    # In --write mode a deviation is not a failure: it is what was repaired.
+    # Only an error is a failure.
     return 1 if stale else 0
 
 

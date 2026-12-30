@@ -1175,6 +1175,147 @@ class TestExpand(unittest.TestCase):
         self.assertEqual(expand_mod.output_name("a/b.py"), "a/b.py")
 
 
+class TestStaleStillFails(unittest.TestCase):
+    """STALE must keep FAILING the gate -- it is not a warning.
+
+    The generated file is not the source: the p-file is. A committed output
+    that differs from the expansion of its own p-file means the two have
+    drifted, and whichever of them is newer, shipping the database with
+    un-expanded code is wrong. The gate has to say so.
+
+    This is the counterpart to the rule that the gate must never REWRITE a
+    p-file from its output: p-files are the source of truth, so the repair is
+    a decision -- does the output carry new code worth lifting into the
+    p-file, or was it simply edited by mistake and gets overwritten? The gate
+    cannot make that call. It must always report the drift.
+    """
+
+    def _run(self, repo):
+        return subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS, "pfiles-check.py"),
+             "--version", "18.0", "."],
+            cwd=repo.path, capture_output=True, text=True)
+
+    def test_a_matching_expansion_is_clean(self):
+        repo = Repo(branches=("18.0",))
+        try:
+            repo.write(".pfiles-allow", "")
+            repo.write("mod/__manifest__.py", "{}\n")
+            repo.write("mod/a.p.py", "X = 1\n")
+            repo.write("mod/a.py", "X = 1\n")
+            repo.commit("add mod")
+            proc = self._run(repo)
+            self.assertNotIn("STALE", proc.stdout,
+                             "a matching expansion must not be STALE")
+        finally:
+            repo.cleanup()
+
+    def test_output_that_differs_from_its_expansion_exits_nonzero(self):
+        repo = Repo(branches=("18.0",))
+        try:
+            repo.write(".pfiles-allow", "")
+            repo.write("mod/__manifest__.py", "{}\n")
+            repo.write("mod/a.p.py", "X = 1\n")
+            repo.write("mod/a.py", "X = 1\n")
+            repo.commit("add mod")
+            # edit the OUTPUT only -- exactly the drift the gate must catch
+            repo.write("mod/a.py", "X = 999\n")
+            repo.commit("edit the generated file only")
+            proc = self._run(repo)
+            self.assertIn("STALE", proc.stdout)
+            self.assertNotEqual(proc.returncode, 0,
+                                "STALE must fail the gate, not warn")
+        finally:
+            repo.cleanup()
+
+
+class TestSyncNeverWritesPfiles(unittest.TestCase):
+    """pfiles-sync must never write the GENERATED content into a p-file.
+
+    p-files are the source of truth. If the sync (or any automation) copied the
+    output back into the source, the editions would silently converge on
+    whatever one branch happened to have -- and the whole point of p-files,
+    one source that expands per edition, would be gone.
+    """
+
+    def test_apply_never_writes_a_pfile_back_from_its_output(self):
+        # The sync copies p-files between branches and expands them. It must
+        # never take a GENERATED file and write it into a .p file: that would
+        # let one branch's output overwrite the shared source, and the point of
+        # a p-file (one source, expanded per edition) would be gone.
+        src = os.path.join(SCRIPTS, "pfiles-sync.py")
+        with open(src, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("pfiles_on", body, "the sync must walk the p-files")
+        for line in body.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            lowered = stripped.lower()
+            writes_pfile = (
+                (".p." in stripped or ".p\"" in stripped)
+                and any(k in lowered for k in ("shutil.copy", "os.replace", "os.rename"))
+            )
+            self.assertFalse(writes_pfile,
+                             "the sync appears to write a p-file: %s" % stripped[:120])
+
+
+class TestExpandWrite(unittest.TestCase):
+    """--write repairs the output; it never touches a p-file."""
+
+    def _repo(self):
+        repo = Repo(branches=("18.0",))
+        repo.write(".pfiles-allow", "")
+        repo.write("mod/__manifest__.py", "{}\n")
+        repo.write("mod/a.p.py", "X = 1\n")
+        repo.write("mod/a.py", "X = 1\n")
+        repo.commit("add mod")
+        return repo
+
+    def _expand(self, repo, *args):
+        return subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS, "pfiles-expand.py"),
+             "--repo", repo.path, "--version", "18.0"] + list(args),
+            capture_output=True, text=True)
+
+    def test_write_overwrites_stale_output_from_its_pfile(self):
+        repo = self._repo()
+        try:
+            repo.write("mod/a.py", "X = 999\n")
+            repo.commit("edit the generated file only")
+            proc = self._expand(repo, "--write")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WROTE", proc.stdout)
+            with open(os.path.join(repo.path, "mod/a.py"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "X = 1\n")
+        finally:
+            repo.cleanup()
+
+    def test_write_never_touches_the_pfile(self):
+        repo = self._repo()
+        try:
+            pf = os.path.join(repo.path, "mod/a.p.py")
+            with open(pf, encoding="utf-8") as fh:
+                before = fh.read()
+            repo.write("mod/a.py", "X = 999\n")
+            repo.commit("edit the generated file only")
+            self._expand(repo, "--write")
+            with open(pf, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before,
+                                 "the p-file is the source: --write must not touch it")
+        finally:
+            repo.cleanup()
+
+    def test_write_leaves_a_matching_output_alone(self):
+        repo = self._repo()
+        try:
+            proc = self._expand(repo, "--write")
+            self.assertEqual(proc.returncode, 0)
+            self.assertNotIn("WROTE", proc.stdout)
+        finally:
+            repo.cleanup()
+
+
 class TestInstallClassification(unittest.TestCase):
     """The install script must tell ENV from MODULE from OK."""
 
@@ -1508,9 +1649,10 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
 
     def test_scripts_follow_the_workflow_sha(self):
         self.assertIn("job.workflow_sha", self.body())
-        # One fetch step per job. There were four while the install job
-        # existed; it was removed 2026-12-30 (no install gate in the workflow).
-        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 3,
+        # One fetch step per job: editions, sync, pfiles and the repair job
+        # that fix-expansion added. (There were four while the install job
+        # existed; it was removed 2026-12-30 -- no install gate in the workflow.)
+        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 4,
                          "all script-fetch steps must use the same ref")
 
     def test_lint_ignores_only_the_known_actionlint_gap(self):
@@ -1518,6 +1660,63 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
                   encoding="utf-8") as fh:
             lint = fh.read()
         self.assertIn("property \"workflow_sha\" is not defined", lint)
+
+
+class TestRepairJobIsNarrow(unittest.TestCase):
+    """The repair job may only regenerate output -- never pick a source branch.
+
+    The check stays check-only: a failing gate must not mean "we fixed it and
+    said nothing". The repair job is a SEPARATE job that only exists to rewrite
+    generated files from their own p-file, and only when the expansion gate is
+    what failed.
+    """
+
+    WF = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+
+    def setUp(self):
+        with open(self.WF, encoding="utf-8") as fh:
+            self.text = fh.read()
+        self.code = "\n".join(l for l in self.text.splitlines()
+                              if not l.lstrip().startswith("#"))
+
+    def test_the_repair_job_exists_and_needs_the_check(self):
+        self.assertIn("fix-expansion:", self.code)
+        i = self.code.index("fix-expansion:")
+        self.assertIn("needs:", self.code[i:i + 400])
+
+    def test_the_repair_job_only_runs_when_expansion_failed(self):
+        # sync failing means the EDITIONS disagree about a p-file -- a single
+        # branch's repair cannot fix that, and it must not try.
+        i = self.code.index("fix-expansion:")
+        block = self.code[i:i + 800]
+        self.assertIn("needs.pfiles.result == 'failure'", block)
+        self.assertIn("needs.sync.result == 'success'", block)
+
+    def test_the_repair_job_does_not_run_pfiles_sync(self):
+        # pfiles-sync --apply compares BRANCHES. With one edition it answers
+        # "Nothing to do" and leaves the drift in place; and picking a source
+        # branch (--from) is a human decision, not a bot's.
+        i = self.code.index("fix-expansion:")
+        block = self.code[i:]
+        self.assertNotIn("pfiles-sync.py", block)
+        self.assertNotIn("--from", block)
+
+    def test_the_repair_job_writes_output_and_verifies(self):
+        i = self.code.index("fix-expansion:")
+        block = self.code[i:]
+        self.assertIn("--write", block, "regenerate the output from its p-file")
+        self.assertIn("pfiles-check.py", block, "verify the repair afterwards")
+
+    def test_only_the_repair_job_can_push(self):
+        # contents: write must be granted to the repair job only.
+        self.assertEqual(self.text.count("contents: write"), 1,
+                         "exactly one job may push")
+        self.assertEqual(self.text.count("git push"), 1,
+                         "exactly one job may push")
+        i = self.text.index("contents: write")
+        job_key = self.text.rindex("\n  fix-expansion:", 0, i)
+        nxt = self.text.find("\n  ", i)
+        self.assertIn("fix-expansion", self.text[job_key:i + 200])
 
 
 class TestInstallableFalseIsNotADefect(unittest.TestCase):
@@ -1580,7 +1779,8 @@ class TestNoInstallJob(unittest.TestCase):
     def test_no_install_job(self):
         self.assertNotIn("install", self.jobs,
                          "the install gate was removed 2026-12-30")
-        self.assertEqual(self.jobs, ["editions", "sync", "pfiles"])
+        self.assertEqual(self.jobs,
+                         ["editions", "sync", "pfiles", "fix-expansion"])
 
     def test_workflow_never_runs_the_install_script(self):
         # Comments may name the script (the header explains why it is gone);
