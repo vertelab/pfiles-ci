@@ -1649,10 +1649,11 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
 
     def test_scripts_follow_the_workflow_sha(self):
         self.assertIn("job.workflow_sha", self.body())
-        # One fetch step per job: editions, sync, pfiles and the repair job
-        # that fix-expansion added. (There were four while the install job
-        # existed; it was removed 2026-12-30 -- no install gate in the workflow.)
-        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 4,
+        # One fetch step per job: editions, sync and pfiles. (There were four
+        # while the install job existed; it was removed 2026-12-30. The repair
+        # is a SEPARATE workflow -- see pfiles-repair.yml -- so it is not
+        # counted here.)
+        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 3,
                          "all script-fetch steps must use the same ref")
 
     def test_lint_ignores_only_the_known_actionlint_gap(self):
@@ -1662,64 +1663,72 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
         self.assertIn("property \"workflow_sha\" is not defined", lint)
 
 
-class TestRepairJobIsNarrow(unittest.TestCase):
-    """The repair job may only regenerate output -- never pick a source branch.
+class TestRepairIsSeparateWorkflow(unittest.TestCase):
+    """The repair is its OWN workflow, triggered by the failing gate run.
 
-    The check stays check-only: a failing gate must not mean "we fixed it and
-    said nothing". The repair job is a SEPARATE job that only exists to rewrite
-    generated files from their own p-file, and only when the expansion gate is
-    what failed.
+    Why separate: the red run must stay on the commit that had the p-file out
+    of step with its output -- that run IS the evidence, and it names the
+    commit. A `needs:` job in the same run turns the whole thing into one
+    story where the repair hides the failure. A workflow_run run has its own
+    log and its own verdict, and it is woken by the failure.
     """
 
     WF = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
+    REPAIR = os.path.join(os.path.dirname(HERE),
+                          ".github/workflows/pfiles-repair.yml")
 
     def setUp(self):
         with open(self.WF, encoding="utf-8") as fh:
             self.text = fh.read()
+        with open(self.REPAIR, encoding="utf-8") as fh:
+            self.repair = fh.read()
         self.code = "\n".join(l for l in self.text.splitlines()
                               if not l.lstrip().startswith("#"))
+        self.rcode = "\n".join(l for l in self.repair.splitlines()
+                               if not l.lstrip().startswith("#"))
 
-    def test_the_repair_job_exists_and_needs_the_check(self):
-        self.assertIn("fix-expansion:", self.code)
-        i = self.code.index("fix-expansion:")
-        self.assertIn("needs:", self.code[i:i + 400])
+    def test_the_gate_stays_check_only(self):
+        # No push, no write permission, no repair inside the reused gate.
+        self.assertNotIn("contents: write", self.text)
+        self.assertNotIn("git push", self.code)
+        self.assertNotIn("--write", self.code)
 
-    def test_the_repair_job_only_runs_when_expansion_failed(self):
-        # sync failing means the EDITIONS disagree about a p-file -- a single
-        # branch's repair cannot fix that, and it must not try.
-        i = self.code.index("fix-expansion:")
-        block = self.code[i:i + 800]
-        self.assertIn("needs.pfiles.result == 'failure'", block)
-        self.assertIn("needs.sync.result == 'success'", block)
-        # a pull_request HEAD is a merge ref -- pushing there writes to a ref
-        # that is not a branch at all
-        self.assertIn("github.event_name != 'pull_request'", block)
+    def test_the_repair_is_triggered_by_the_failing_run(self):
+        self.assertRegex(self.rcode, r"(?m)^on:\s*$|^on: ")
+        self.assertIn("workflow_run:", self.rcode)
+        self.assertIn("types: [completed]", self.rcode)
+        self.assertIn("workflows: [\"pfiles\"]", self.rcode)
 
-    def test_the_repair_job_does_not_run_pfiles_sync(self):
-        # pfiles-sync --apply compares BRANCHES. With one edition it answers
-        # "Nothing to do" and leaves the drift in place; and picking a source
-        # branch (--from) is a human decision, not a bot's.
-        i = self.code.index("fix-expansion:")
-        block = self.code[i:]
-        self.assertNotIn("pfiles-sync.py", block)
-        self.assertNotIn("--from", block)
+    def test_the_repair_only_runs_on_failure(self):
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'",
+                      self.rcode)
 
-    def test_the_repair_job_writes_output_and_verifies(self):
-        i = self.code.index("fix-expansion:")
-        block = self.code[i:]
-        self.assertIn("--write", block, "regenerate the output from its p-file")
-        self.assertIn("pfiles-check.py", block, "verify the repair afterwards")
+    def test_the_repair_checks_out_the_triggering_commit(self):
+        # workflow_run sets GITHUB_SHA to the DEFAULT BRANCH head, so the
+        # triggering commit has to be named explicitly or we repair the wrong
+        # tree.
+        self.assertIn("github.event.workflow_run.head_sha", self.rcode)
 
-    def test_only_the_repair_job_can_push(self):
-        # contents: write must be granted to the repair job only.
-        self.assertEqual(self.text.count("contents: write"), 1,
-                         "exactly one job may push")
-        self.assertEqual(self.text.count("git push"), 1,
-                         "exactly one job may push")
-        i = self.text.index("contents: write")
-        job_key = self.text.rindex("\n  fix-expansion:", 0, i)
-        nxt = self.text.find("\n  ", i)
-        self.assertIn("fix-expansion", self.text[job_key:i + 200])
+    def test_the_repair_only_repairs_the_expansion_job(self):
+        # A branch sync failure means the EDITIONS disagree about a p-file --
+        # one branch cannot fix that, and choosing a source branch is a human
+        # decision. Called-workflow jobs are named "<caller> / <inner>".
+        self.assertIn("(^|/ )pfiles$", self.rcode)
+        self.assertIn("--jq", self.rcode)
+
+    def test_the_repair_never_writes_a_pfile_or_picks_a_source(self):
+        self.assertNotIn("pfiles-sync.py", self.rcode)
+        self.assertNotIn("--from", self.rcode)
+        self.assertIn("--write", self.rcode)
+
+    def test_the_repair_verifies_after_pushing(self):
+        self.assertIn("pfiles-check.py", self.rcode)
+        self.assertIn("pfiles-expand.py", self.rcode)
+
+    def test_only_the_repair_may_push(self):
+        self.assertEqual((self.text + self.repair).count("contents: write"), 1,
+                         "exactly one workflow may push")
+        self.assertIn("contents: write", self.repair)
 
 
 class TestInstallableFalseIsNotADefect(unittest.TestCase):
@@ -1782,8 +1791,7 @@ class TestNoInstallJob(unittest.TestCase):
     def test_no_install_job(self):
         self.assertNotIn("install", self.jobs,
                          "the install gate was removed 2026-12-30")
-        self.assertEqual(self.jobs,
-                         ["editions", "sync", "pfiles", "fix-expansion"])
+        self.assertEqual(self.jobs, ["editions", "sync", "pfiles"])
 
     def test_workflow_never_runs_the_install_script(self):
         # Comments may name the script (the header explains why it is gone);

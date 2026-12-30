@@ -90,17 +90,37 @@ they differ the gate fails — as it must: shipping a database with un-expanded
 code is wrong whichever of the two is newer.
 
 Reporting is not fixing, though. The repair needs no judgement: **the p-file is
-the source**, so the output is regenerated from it. That is a second job,
-`fix-expansion`, which runs only when gate 2 failed (not when the edition sync
-failed — a single branch cannot fix `18.0` and `20.0` disagreeing about a p-file):
+the source**, so the output is regenerated from it. That is a **separate
+workflow**, `.github/workflows/pfiles-repair.yml`, woken by the failing run:
+
+```yaml
+on:
+  workflow_run:
+    workflows: ["pfiles"]      # the caller's top-level name
+    types: [completed]
+```
+
+and it does the one mechanical half:
 
 ```bash
 python .github/pfiles-expand.py --repo . --version "$VERSION" --write
 ```
 
-then commits the regenerated output and runs the checks again on the pushed
-tree. The check job stays check-only and read-only; `fix-expansion` is the only
-job with `contents: write`.
+then commits the regenerated output and verifies on the pushed tree.
+
+**Why two workflows and not one run with `needs:`** — the red run has to stay
+where the evidence is:
+
+| | One run (`needs:`) | Two runs (`workflow_run`) |
+|---|---|---|
+| The red run | the repair runs *inside* it, and the run ends green | stays red, on the commit that actually had the drifted file |
+| Which commit? | you have to open the run and read the jobs | the red run **is** the answer, and the repair run names the same SHA |
+| The repair | a job in someone else's log | its own run, its own log, its own verdict |
+
+The gate is check-only and read-only; `pfiles-repair.yml` is the only workflow
+with `contents: write`. It repairs only when gate 2's job failed — a `sync`
+failure means the *editions* disagree about a p-file, which one branch cannot
+fix and which needs a human to choose a source branch.
 
 What the repair deliberately does **not** do:
 
@@ -274,7 +294,7 @@ and the gate immediately shows what remains.
 
 ### 1. The caller
 
-Create `.github/workflows/pfiles.yml` in the repo:
+Two files. First `.github/workflows/pfiles.yml` — the gate:
 
 ```yaml
 name: pfiles
@@ -289,8 +309,25 @@ jobs:
     uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v1
 ```
 
+Second `.github/workflows/pfiles-repair.yml` — the repair that the failing
+gate wakes (copy it from this repository verbatim):
+
+```bash
+cp .github/workflows/pfiles-repair.yml  <your-repo>/.github/workflows/
+```
+
 That is the whole file. No scripts are copied — they are fetched from this
 repository.
+
+⚠ **The repair file must be on the repo's DEFAULT branch.** A
+`workflow_run` trigger is only read from there (GitHub: *"This event will only
+trigger a workflow run if the workflow file exists on the default branch"*).
+For `odoo-account` that is `14.0`, not `18.0` — put the file on the default
+branch, not on the edition branch you happen to work on.
+
+The repair names the gate workflow by its **name** (`pfiles`), not by file, so
+the caller's top-level `name:` has to stay `pfiles` if the repair is to be
+woken.
 
 ### 2. Which editions the repo supports
 
@@ -391,7 +428,8 @@ definition of a finished release.
 ## Files
 
 ```
-.github/workflows/pfiles.yml   reusable workflow (workflow_call)
+.github/workflows/pfiles.yml   reusable workflow (workflow_call) -- the gate
+.github/workflows/pfiles-repair.yml   the repair; copy into each repo
 .github/workflows/test.yml     runs the test suite on every change
 scripts/pfiles-check.py        coverage, expansion, security format
 scripts/pfiles-editions.py     reads .pfiles-ci, lists the editions
