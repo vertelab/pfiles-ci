@@ -38,6 +38,7 @@ manifest_mod = load("pfiles-manifest-version.py")
 editions_mod = load("pfiles-editions.py")
 expand_mod = load("pfiles-expand.py")
 sync_mod = load("pfiles-sync.py")
+notify_mod = load("pfiles-notify.py")
 
 
 def git(repo, *args, check=True):
@@ -1717,7 +1718,10 @@ class TestRepairIsSeparateWorkflow(unittest.TestCase):
         self.assertIn("--jq", self.rcode)
 
     def test_the_repair_never_writes_a_pfile_or_picks_a_source(self):
-        self.assertNotIn("pfiles-sync.py", self.rcode)
+        # --apply would copy p-files between branches; --from would pick a
+        # source branch. Neither belongs here. `--check --json` is fine: it only
+        # READS the findings, to put them in the mail.
+        self.assertNotIn("--apply", self.rcode)
         self.assertNotIn("--from", self.rcode)
         self.assertIn("--write", self.rcode)
 
@@ -1729,6 +1733,92 @@ class TestRepairIsSeparateWorkflow(unittest.TestCase):
         self.assertEqual((self.text + self.repair).count("contents: write"), 1,
                          "exactly one workflow may push")
         self.assertIn("contents: write", self.repair)
+
+
+class TestNotify(unittest.TestCase):
+    """The mail says WHICH file, WHICH branch, WHICH module and WHO pushed.
+
+    GitHub's own "workflow failed" mail says only that something is red. It
+    cannot be changed -- it is GitHub's -- so the gate sends its own.
+    """
+
+    def _repo(self):
+        repo = Repo(branches=("18.0",))
+        repo.write(".pfiles-ci", "pfiles-ci: 1\neditions: 18.0\n")
+        repo.write("mod/__manifest__.py", "{}\n")
+        repo.write("mod/a.p.py", "X = 1\n")
+        repo.write("mod/a.py", "X = 1\n")
+        repo.commit("add mod")
+        return repo
+
+    def test_a_missing_smtp_host_is_a_silent_no_op(self):
+        # A broken mail path must never fail the gate: the red run is already
+        # the evidence, the mail is a convenience.
+        repo = self._repo()
+        try:
+            sha = repo.git("rev-parse", "HEAD") if hasattr(repo, "git") else None
+            env = dict(os.environ)
+            env.pop("SMTP_HOST", None)
+            proc = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pfiles-notify.py"),
+                 "--repo", repo.path, "--branch", "18.0", "--sha", "HEAD",
+                 "--kind", "expansion", "--stale", "/dev/null"],
+                capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        finally:
+            repo.cleanup()
+
+    def test_the_sync_mail_names_file_branch_module_and_pusher(self):
+        findings = {
+            "missing": {"19.0": ["knowledge_ai/__manifest__.p.py",
+                                 "knowledge_ai/models/joplin_note.p.py"]},
+            "missing_modules": {"19.0": ["knowledge_ai"]},
+            "diverged": [], "diverged_csv": [],
+        }
+        subject, body = notify_mod.render_sync(
+            findings, "19.0", "abc123", "Marcus", "m@vertel.se", "add mod")
+        self.assertIn("19.0", subject)
+        self.assertIn("19.0", body)
+        self.assertIn("knowledge_ai", body)
+        self.assertIn("__manifest__.p.py", body)
+        self.assertIn("Marcus <m@vertel.se>", body)
+        self.assertIn("--from", body, "the mail must say a human picks the source")
+
+    def test_the_expansion_mail_says_the_repair_already_ran(self):
+        subject, body = notify_mod.render_expansion(
+            ["mod/views/x.xml"], "18.0", "abc123", "Marcus", "m@vertel.se",
+            "edit output", fixed=True)
+        self.assertIn("mod/views/x.xml", body)
+        self.assertIn("The repair has run", body)
+
+    def test_diverged_entries_are_objects_not_strings(self):
+        # pfiles-sync --json reports {path, branches}; treating them as strings
+        # crashed the renderer with TypeError comparing dicts.
+        findings = {"missing": {}, "missing_modules": {},
+                    "diverged": [{"path": "mod/a.p.py",
+                                  "branches": ["18.0", "19.0"]}],
+                    "diverged_csv": [{"path": "mod/security/ir.access.csv",
+                                      "branches": ["18.0", "19.0"]}]}
+        subject, body = notify_mod.render_sync(
+            findings, "18.0", "abc123", "M", "m@vertel.se", "x")
+        self.assertIn("mod/a.p.py", body)
+        self.assertIn("ir.access.csv", body)
+
+    def test_the_notifier_never_sends_without_an_address(self):
+        # No author address means nothing to send to -- and that is not an error.
+        repo = self._repo()
+        try:
+            env = dict(os.environ)
+            env["SMTP_HOST"] = "mail.invalid"
+            proc = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pfiles-notify.py"),
+                 "--repo", repo.path, "--branch", "18.0",
+                 "--sha", "0" * 40, "--kind", "expansion",
+                 "--stale", "/dev/null"],
+                capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        finally:
+            repo.cleanup()
 
 
 class TestInstallableFalseIsNotADefect(unittest.TestCase):

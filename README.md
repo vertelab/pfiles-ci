@@ -134,6 +134,36 @@ So the two halves of the rule: the gate always *reports* drift, and it
 regenerates the *output* from the p-file. Whether the drift was new code worth
 keeping is the one question it must never answer for you.
 
+### The mail: what GitHub's own mail does not say
+
+GitHub notifies on a red workflow (`notifications@github.com`). That mail says
+*something* is red. It cannot be changed -- it is GitHub's -- and it does not
+say which file, which branch, which module, or who pushed.
+
+`pfiles-repair.yml` sends a mail of its own, built from the same findings the
+gate failed on:
+
+| Signal | Says |
+|---|---|
+| `sync` failed | which p-files/modules are missing on which branch, plus the commit, the author and the exact `--apply --from <branch>` command. No repair exists: choosing the source branch is a human decision |
+| `expansion` failed | which output files differ from their p-file, plus the commit and the author. The repair has already run, so the mail is for information |
+
+Mail is sent over SMTP and needs repo (or org) secrets:
+
+```
+SMTP_HOST   SMTP_PORT (default 587)   SMTP_USER   SMTP_PASS   SMTP_FROM
+```
+
+⚠ **Without `SMTP_HOST` it is a silent no-op.** A broken mail path must never
+fail the gate -- the red run is already the evidence. So it can be rolled out
+one repo at a time: a repo without the secrets still gets its gate, just no
+mail of its own.
+
+The recipient is the **author of the commit** (`%ae` of the triggering SHA),
+with the committer shown too when it differs (a rebase or a bot has a different
+committer). Git does not record who *pushed* -- that lives only in the server
+log -- so the author is the closest there is.
+
 ### There is deliberately no install gate
 
 The gate used to carry a fifth job, `install`: a per-edition matrix that
@@ -436,8 +466,9 @@ scripts/pfiles-editions.py     reads .pfiles-ci, lists the editions
 scripts/pfiles-expand.py       expands per edition (--write = repair the output)
 scripts/pfiles-install.sh      installs a module, separates ENV from MODULE
 scripts/pfiles-sync.py         measures and repairs drift between branches
+scripts/pfiles-notify.py       mails the pusher: file, branch, module, who
 scripts/pfiles-gate-version.py moves every caller to the latest tag
-tests/test_pfiles.py           137 tests, no pytest required
+tests/test_pfiles.py           145 tests, no pytest required
 tests/test_gate_version.py     3 tests for the tag bump
 ```
 
