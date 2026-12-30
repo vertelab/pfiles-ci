@@ -83,6 +83,37 @@ Four gates plus a sync check:
 | 4 | **Build** | Does it compile and parse? | `compileall` or XML parse fails |
 | — | **Sync** | Are the same p-files on every edition branch? | Drift between branches |
 
+### A failing expansion is repaired, but never by the check itself
+
+Gate 2 compares the committed output with the expansion of its own p-file. When
+they differ the gate fails — as it must: shipping a database with un-expanded
+code is wrong whichever of the two is newer.
+
+Reporting is not fixing, though. The repair needs no judgement: **the p-file is
+the source**, so the output is regenerated from it. That is a second job,
+`fix-expansion`, which runs only when gate 2 failed (not when the edition sync
+failed — a single branch cannot fix `18.0` and `20.0` disagreeing about a p-file):
+
+```bash
+python .github/pfiles-expand.py --repo . --version "$VERSION" --write
+```
+
+then commits the regenerated output and runs the checks again on the pushed
+tree. The check job stays check-only and read-only; `fix-expansion` is the only
+job with `contents: write`.
+
+What the repair deliberately does **not** do:
+
+| It does not | Why |
+|---|---|
+| **write a p-file** | Lifting code from the output into the source is an active decision — is this new code, a bug fix, a version bump? — and belongs to a human or an agent reading the diff. Automation that guesses there would rewrite the source with its own output, and the point of p-files (one source, expanded per edition) would be gone. |
+| **run `pfiles-sync --apply`** | That compares *branches*. On a single branch it answers `Nothing to do` (measured) and leaves the drift. Choosing a source branch (`--from`) is a human decision anyway. |
+| **add files** | A p-file with no committed output is a coverage gap for gate 1 to report, not something to fill in. |
+
+So the two halves of the rule: the gate always *reports* drift, and it
+regenerates the *output* from the p-file. Whether the drift was new code worth
+keeping is the one question it must never answer for you.
+
 ### There is deliberately no install gate
 
 The gate used to carry a fifth job, `install`: a per-edition matrix that
@@ -364,11 +395,11 @@ definition of a finished release.
 .github/workflows/test.yml     runs the test suite on every change
 scripts/pfiles-check.py        coverage, expansion, security format
 scripts/pfiles-editions.py     reads .pfiles-ci, lists the editions
-scripts/pfiles-expand.py       expands per edition into its own directory
+scripts/pfiles-expand.py       expands per edition (--write = repair the output)
 scripts/pfiles-install.sh      installs a module, separates ENV from MODULE
 scripts/pfiles-sync.py         measures and repairs drift between branches
 scripts/pfiles-gate-version.py moves every caller to the latest tag
-tests/test_pfiles.py           61 tests, no pytest required
+tests/test_pfiles.py           137 tests, no pytest required
 tests/test_gate_version.py     3 tests for the tag bump
 ```
 
