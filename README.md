@@ -73,7 +73,7 @@ change.
 
 ## What it checks
 
-Five gates plus a sync check:
+Four gates plus a sync check:
 
 | # | Gate | Asks | Fails when |
 |---|---|---|---|
@@ -81,11 +81,28 @@ Five gates plus a sync check:
 | 2 | **Expansion** | Does committed output match the p-files? | Output is stale (`STALE`) |
 | 3 | **Syntax** | Are the directives written correctly? | `#if` instead of `# #if` |
 | 4 | **Build** | Does it compile and parse? | `compileall` or XML parse fails |
-| 5 | **Install** | Do the modules install in THEIR edition? | A module fails to load |
 | — | **Sync** | Are the same p-files on every edition branch? | Drift between branches |
 
-Gates 1–4 run once. Gate 5 runs **per edition** in a matrix, so a broken 20.0
-cannot hide behind a green 18.0.
+### There is deliberately no install gate
+
+The gate used to carry a fifth job, `install`: a per-edition matrix that
+cloned OCB, started PostgreSQL and installed every module in a clean database.
+It was never part of the p-file check — it grew in while the gate was being
+built — and it turned the gate into a full Odoo installation: about 1h50m per
+edition, needing Enterprise dependencies on the runner, and reporting
+environment gaps that say nothing about the p-files. A red gate could mean
+"your p-files drifted" or "the runner lacks langchain_core".
+
+Removed 2026-12-30, agreed with the gate's author. The p-file check answers
+whether the p-files are consistent and expand; whether the modules install is
+a separate question, answered where the modules actually run.
+
+`scripts/pfiles-install.sh` and its tests remain. It is still a runnable gate
+for one module on demand:
+
+```
+.github/pfiles-install.sh 20.0 /tmp/expand/module module   # rc 0 OK, 4 ENV, 6 MODULE
+```
 
 ### The manifest version names no edition
 
@@ -123,7 +140,7 @@ collapses an existing chain into the single version line it produced.
 
 ### Environment error vs broken module
 
-Gate 5 distinguishes three outcomes:
+`pfiles-install.sh` distinguishes three outcomes:
 
 | Outcome | Means | Fails? |
 |---|---|---|
@@ -133,8 +150,9 @@ Gate 5 distinguishes three outcomes:
 | **MODULE (owner named)** | A data file in a *dependency* is broken | **Yes** — but the message names the dependency |
 
 A missing dependency must not send the developer looking inside their own
-module. The job reports how many of the total were proved, and an edition
-where **no** module could be proved fails — the gate then achieved nothing.
+module. The script reports how many of the total were proved, and an edition
+where **no** module could be proved fails — a gate that achieved nothing must
+not look like a gate that approved everything.
 
 The classification is only worth something if it is **specific**. These four
 cases all print a message naming the module under test, and only the last one
@@ -160,34 +178,21 @@ to get its own failure annotation, so one defect produced a mail per dependent
 module. The edition still fails (the chain really is uninstallable), but the
 message now names the file to open.
 
-### Gate 5 tests the edition it names
+### The script tests the edition it names
 
-The `installation (N.0)` leg checks out **its own edition branch**, not the
-branch that triggered the workflow:
-
-```yaml
-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || matrix.edition }}
-```
-
-A bare `actions/checkout` takes the triggering branch, so a push to 18.0 ran
-the 18.0 tree in all three matrix legs. The 20.0 leg then reported failures
-for modules that **do not exist on 20.0 at all**, and three editions' worth of
-mail described one tree. A step after the checkout refuses to continue if the
-branch is not the one the matrix claims, so a wrong ref fails loudly instead
-of being read as a broken module three steps later.
-
-A pull request is the exception: there the point is to test the PR's own code,
-so the ref is `head.sha`, and the step instead asserts that the PR targets the
-edition this leg tests (`github.base_ref`).
+The script checks out nothing itself; it reads the edition from its first
+argument and refuses to run if the tree it is pointed at is a different
+series. When the CI job existed it checked out **its own** edition branch
+rather than the triggering one, so the 20.0 leg never tested an 18.0 tree.
+That job is gone; if you call the script yourself, `PFILES_OCB_SRC` and the
+edition argument are your responsibility.
 
 ### Local runs name their own interpreter
 
 `pfiles-install.sh` runs `odoo-bin` with `$PYTHON`, which defaults to `python3`.
-CI is right: `setup-python` is the interpreter the workflow pip-installed
-Odoo's dependencies into. A local run against a pfile venv is **not**: PATH
-gives the system python, which lacks `babel`/`decorator`, so `odoo-bin
---version` crashes and the script reports *"wrong edition would run"* for a
-tree that is perfectly fine.
+A run inside an Odoo venv is **not** right: PATH gives the system python, which
+lacks `babel`/`decorator`, so `odoo-bin --version` crashes and the script
+reports *"wrong edition would run"* for a tree that is perfectly fine.
 
 ```bash
 PFILES_PYTHON=/opt/odoo/pfile/20.0/venv/bin/python \
@@ -358,7 +363,7 @@ definition of a finished release.
 .github/workflows/pfiles.yml   reusable workflow (workflow_call)
 .github/workflows/test.yml     runs the test suite on every change
 scripts/pfiles-check.py        coverage, expansion, security format
-scripts/pfiles-editions.py     reads .pfiles-ci, builds the matrix
+scripts/pfiles-editions.py     reads .pfiles-ci, lists the editions
 scripts/pfiles-expand.py       expands per edition into its own directory
 scripts/pfiles-install.sh      installs a module, separates ENV from MODULE
 scripts/pfiles-sync.py         measures and repairs drift between branches
@@ -383,7 +388,7 @@ They cover the parts that have actually gone wrong:
 | Domains | `uid` fails on 20, `user.id` passes, and a domain split by commas is rejoined |
 | Config | editions and deps parsing, comments, dedupe, missing branches |
 | Sync | identical branches pass; a missing file and differing content are both reported |
-| Install | usage errors, and that a psql-less environment gives ENV, never OK |
+| Install script | usage errors, and that a psql-less environment gives ENV, never OK |
 | Language | no Swedish characters in the source |
 
 The suite caught two real defects while it was being written: a `manifest`

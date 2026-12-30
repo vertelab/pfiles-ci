@@ -12,6 +12,7 @@ working Odoo, which is the CI job's business, not a unit test's.
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1487,8 +1488,10 @@ class TestScriptsComeFromThePinnedRef(unittest.TestCase):
 
     def test_scripts_follow_the_workflow_sha(self):
         self.assertIn("job.workflow_sha", self.body())
-        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 4,
-                         "all four script-fetch steps must use the same ref")
+        # One fetch step per job. There were four while the install job
+        # existed; it was removed 2026-12-30 (no install gate in the workflow).
+        self.assertEqual(self.body().count("inputs.ref || job.workflow_sha"), 3,
+                         "all script-fetch steps must use the same ref")
 
     def test_lint_ignores_only_the_known_actionlint_gap(self):
         with open(os.path.join(os.path.dirname(HERE), ".github/workflows/test.yml"),
@@ -1529,14 +1532,19 @@ class TestInstallableFalseIsNotADefect(unittest.TestCase):
                         body.index("PFILES_BROKEN="))
 
 
-class TestInstallJobChecksOutItsEdition(unittest.TestCase):
-    """installation (20.0) must test the 20.0 branch, not the triggering one.
+class TestNoInstallJob(unittest.TestCase):
+    """The workflow must NOT install the modules.
 
-    A bare actions/checkout gets the branch that triggered the workflow, so a
-    push to 18.0 ran the 18.0 tree in all three matrix legs. The 20.0 leg then
-    reported failures for modules that do not exist on 20.0 at all
-    (linkedin_contacts, crm_sni, crm_website_campaign, crm_campaign_vrtl) --
-    three editions of failure mail about one tree.
+    The gate used to carry a fifth job, `install`: a per-edition matrix that
+    cloned OCB, started PostgreSQL and installed every module in a clean
+    database. It was never part of the p-file check and turned the gate into a
+    full Odoo installation -- ~1h50m per edition, needing Enterprise
+    dependencies on the runner and reporting environment gaps that say nothing
+    about the p-files. A red gate could mean "your p-files drifted" or "the
+    runner lacks langchain_core".
+
+    Removed 2026-12-30, agreed with the gate's author. This test keeps it out:
+    the script stays runnable on demand, but the workflow does not call it.
     """
 
     WORKFLOW = os.path.join(os.path.dirname(HERE), ".github/workflows/pfiles.yml")
@@ -1544,25 +1552,36 @@ class TestInstallJobChecksOutItsEdition(unittest.TestCase):
     def setUp(self):
         with open(self.WORKFLOW, encoding="utf-8") as fh:
             self.text = fh.read()
-        # The install job is the last job in the file.
-        self.install = self.text[self.text.index("\n  install:"):]
+        # Job keys are the 2-space-indented "name:" lines under jobs:.
+        # Parsed by hand so the suite keeps running without PyYAML.
+        block = self.text[self.text.index("\njobs:"):]
+        self.jobs = re.findall(r"^  ([a-z][a-z0-9_-]*):$", block, re.M)
 
-    def test_install_job_selects_the_matrix_edition(self):
-        self.assertIn("matrix.edition", self.install)
-        self.assertIn("ref: ${{", self.install)
+    def test_no_install_job(self):
+        self.assertNotIn("install", self.jobs,
+                         "the install gate was removed 2026-12-30")
+        self.assertEqual(self.jobs, ["editions", "sync", "pfiles"])
 
-    def test_install_job_proves_the_ref(self):
-        # A wrong or unavailable ref must fail loudly, not be read as a broken
-        # module three steps later.
-        self.assertIn("Prove the tree is the edition it claims", self.install)
-        self.assertIn("refusing to test the wrong tree", self.install)
+    def test_workflow_never_runs_the_install_script(self):
+        # Comments may name the script (the header explains why it is gone);
+        # what must not exist is a step that runs it.
+        code = [l for l in self.text.splitlines() if not l.lstrip().startswith("#")]
+        body = "\n".join(code)
+        self.assertNotIn("pfiles-install.sh 2", body)
+        self.assertNotIn("PFILES_DB_FRESH", body)
+        self.assertNotIn("PFILES_OCB_CACHE", body)
 
-    def test_pull_request_still_tests_the_pull_request(self):
-        # A PR must run its own code. The SHA, not the branch name: a checkout
-        # of a branch ref is detached, so comparing rev-parse output to the
-        # edition would fail every PR.
-        self.assertIn("pull_request.head.sha", self.install)
-        self.assertIn("github.base_ref", self.install)
+    def test_editions_job_exports_no_matrix(self):
+        # The matrix existed only for the install legs; its output went with them.
+        block = self.text[:self.text.index("\n  sync:")]
+        self.assertNotIn("matrix:", block)
+        self.assertNotIn("deps=", block)
+
+    def test_the_script_itself_remains(self):
+        # Removing the job does not throw away the tool: the same script is how
+        # you prove one module by hand.
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(HERE), "scripts",
+                                                   "pfiles-install.sh")))
 
 
 class TestNoSwedishInScripts(unittest.TestCase):
